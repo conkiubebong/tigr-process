@@ -1,0 +1,67 @@
+# tests/test_win_list.tg - Windows process listing tests (proc_win_list.tg).
+#
+#   test_win_list
+#
+# Checks that:
+#   - list_pids() returns at least one PID
+#   - the current process ID appears in that list
+#   - process_info(self_pid).name is not empty
+#   - list_processes() returns at least 5 entries
+
+from testkit import T
+from proc_win_list import list_pids, open_process, process_info, list_processes, ProcInfo
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcessId() -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(h: int) -> i32:
+    pass
+
+
+t: T = T("test_win_list")
+
+
+def test_list_pids() -> None:
+    pids: list[int] = list_pids()
+    t.ok("list_pids returns at least one pid", len(pids) >= 1)
+    self_pid: int = int(GetCurrentProcessId())
+    found: bool = False
+    for pid in pids:
+        if pid == self_pid:
+            found = True
+    t.ok("current process pid is in the list", found)
+
+
+def test_process_info_self() -> None:
+    self_pid: int = int(GetCurrentProcessId())
+    info: ProcInfo = process_info(self_pid)
+    t.eq_int("process_info pid field matches", info.pid, self_pid)
+    t.ok("process name is not empty", info.name != "")
+
+
+def test_open_process() -> None:
+    self_pid: int = int(GetCurrentProcessId())
+    h: int = open_process(self_pid)
+    t.ok("open_process returns nonzero handle for self", h != 0)
+    if h != 0:
+        CloseHandle(h)
+
+
+def test_list_processes() -> None:
+    procs: list[ProcInfo] = list_processes()
+    t.ok("list_processes returns at least 5 processes", len(procs) >= 5)
+
+
+def main() -> None:
+    test_list_pids()
+    test_process_info_self()
+    test_open_process()
+    test_list_processes()
+    t.finish()
+
+
+main()

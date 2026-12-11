@@ -126,6 +126,13 @@ if ($Linux) {
     if ($LASTEXITCODE -ne 0) { $failed++ }
 }
 
+# ---- 3c. Windows process listing
+Write-Host '== test_win_list'
+Build (Join-Path $PSScriptRoot 'test_win_list.tg') (Join-Path $work 'test_win_list.exe')
+$wlLines = Run-Controlled (Join-Path $work 'test_win_list.exe') @()
+$wlLines | ForEach-Object { Write-Host $_ }
+if ($wlLines -notmatch ': passed=\d+ failed=0') { Write-Host 'test_win_list did not pass'; $failed++ }
+
 # ---- 4. golden comparison
 Write-Host '== golden comparison'
 & (Join-Path $PSScriptRoot 'make_cases.ps1') | Out-Null

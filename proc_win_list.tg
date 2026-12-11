@@ -1,0 +1,242 @@
+# proc_win_list.tg - enumerate running processes on Windows.
+#
+# Uses PSAPI (EnumProcesses, GetProcessMemoryInfo) and kernel32
+# (OpenProcess, QueryFullProcessImageNameW, GetProcessTimes) APIs available
+# on Windows 10 and later; NtQueryInformationProcess from ntdll for the
+# parent PID.
+#
+# Public API:
+#   class ProcInfo
+#   list_pids() -> list[int]
+#   open_process(pid: int) -> int
+#   process_name(pid: int) -> str
+#   process_memory(pid: int) -> int
+#   process_cpu_times(pid: int) -> list[int]       [kernel_ms, user_ms] or []
+#   process_info(pid: int) -> ProcInfo
+#   list_processes() -> list[ProcInfo]
+#
+# Errors (access denied, process exited): every function returns its zero /
+# empty value silently; no exception is raised. list_processes() includes
+# every PID returned by EnumProcesses; processes that could not be opened
+# have empty name and exe fields.
+
+import mem
+
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(h: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def OpenProcess(access: u32, inherit: i32, pid: u32) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcessId() -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def QueryFullProcessImageNameW(process: int, flags: u32, name: list[u16], size: list[u32]) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetProcessTimes(process: int, creation: int, exit_time: int, kernel: int, user_time: int) -> i32:
+    pass
+
+
+@extern("C", dll="psapi.dll")
+def EnumProcesses(pids: int, cb: u32, needed: list[u32]) -> i32:
+    pass
+
+
+@extern("C", dll="psapi.dll")
+def GetProcessMemoryInfo(process: int, counters: int, cb: u32) -> i32:
+    pass
+
+
+@extern("C", dll="ntdll.dll")
+def NtQueryInformationProcess(process: int, info_class: u32, info: int, size: u32, ret_size: int) -> i32:
+    pass
+
+
+# PROCESS_QUERY_LIMITED_INFORMATION: enough for image name, times and memory.
+_PROC_QUERY_LIMITED: int = 0x1000
+
+# PROCESS_MEMORY_COUNTERS_EX offsets (x64, all SIZE_T fields are 8 bytes)
+_PMC_SIZE: int = 80
+_PMC_WORKING_SET_OFS: int = 16   # WorkingSetSize
+_PMC_PAGEFILE_OFS: int = 56      # PagefileUsage (private committed bytes)
+
+# NtQueryInformationProcess class 0: ProcessBasicInformation (x64, 48 bytes)
+# Layout: ExitStatus(8) PebBase(8) AffinityMask(8) BasePriority(8)
+#         UniqueProcessId(8) InheritedFromUniqueProcessId(8)
+_PBI_CLASS: int = 0
+_PBI_SIZE: int = 48
+_PBI_PARENT_OFS: int = 40        # InheritedFromUniqueProcessId
+
+
+class ProcInfo:
+    """A snapshot of one running process."""
+
+    pid: int
+    name: str
+    exe: str
+    memory_bytes: int
+    virtual_bytes: int
+    kernel_ms: int
+    user_ms: int
+    parent_pid: int
+
+    def __init__(self) -> None:
+        self.pid = 0
+        self.name = ""
+        self.exe = ""
+        self.memory_bytes = 0
+        self.virtual_bytes = 0
+        self.kernel_ms = 0
+        self.user_ms = 0
+        self.parent_pid = 0
+
+
+def list_pids() -> list[int]:
+    """All PIDs currently running on this machine."""
+    max_pids: int = 4096
+    buf: int = mem.alloc(max_pids * 4)
+    needed: list[u32] = [u32(0)]
+    ok: i32 = EnumProcesses(buf, u32(max_pids * 4), needed)
+    result: list[int] = []
+    if ok == i32(0):
+        mem.free(buf)
+        return result
+    count: int = int(needed[0]) // 4
+    for i in range(count):
+        pid: int = int(mem.read_u32(buf + i * 4))
+        result.append(pid)
+    mem.free(buf)
+    return result
+
+
+def open_process(pid: int) -> int:
+    """Open a process handle with query access; returns 0 on failure."""
+    h: int = OpenProcess(u32(_PROC_QUERY_LIMITED), i32(0), u32(pid))
+    if h == -1:
+        return 0
+    return h
+
+
+def process_name(pid: int) -> str:
+    """The executable name (last path segment) for `pid`; "" on access denied."""
+    h: int = open_process(pid)
+    if h == 0:
+        return ""
+    name_buf: list[u16] = []
+    name_buf.resize(32768)
+    size: list[u32] = [u32(32768)]
+    ok: i32 = QueryFullProcessImageNameW(h, u32(0), name_buf, size)
+    CloseHandle(h)
+    if ok == i32(0):
+        return ""
+    n: int = int(size[0])
+    full: str = name_buf.decode_utf16(n)
+    slash: int = full.rfind("\\")
+    if slash >= 0:
+        return full[slash + 1:]
+    return full
+
+
+def process_memory(pid: int) -> int:
+    """Working set (RSS) in bytes for `pid`; 0 on access denied."""
+    h: int = open_process(pid)
+    if h == 0:
+        return 0
+    buf: int = mem.alloc(_PMC_SIZE)
+    mem.write_u32(buf, _PMC_SIZE)
+    ok: i32 = GetProcessMemoryInfo(h, buf, u32(_PMC_SIZE))
+    CloseHandle(h)
+    result: int = 0
+    if ok != i32(0):
+        result = int(mem.read_u64(buf + _PMC_WORKING_SET_OFS))
+    mem.free(buf)
+    return result
+
+
+def process_cpu_times(pid: int) -> list[int]:
+    """[kernel_ms, user_ms] for `pid`; [] on access denied."""
+    h: int = open_process(pid)
+    if h == 0:
+        return []
+    ft: int = mem.alloc(32)
+    ok: i32 = GetProcessTimes(h, ft, ft + 8, ft + 16, ft + 24)
+    CloseHandle(h)
+    result: list[int] = []
+    if ok != i32(0):
+        result.append(int(mem.read_u64(ft + 16)) // 10000)
+        result.append(int(mem.read_u64(ft + 24)) // 10000)
+    mem.free(ft)
+    return result
+
+
+def _parent_pid_from_handle(h: int) -> int:
+    """Parent PID via NtQueryInformationProcess; 0 on failure."""
+    buf: int = mem.alloc(_PBI_SIZE)
+    ret: int = 0
+    status: i32 = NtQueryInformationProcess(h, u32(_PBI_CLASS), buf, u32(_PBI_SIZE), 0)
+    if status == i32(0):
+        ret = int(mem.read_u64(buf + _PBI_PARENT_OFS))
+    mem.free(buf)
+    return ret
+
+
+def process_info(pid: int) -> ProcInfo:
+    """A full snapshot of `pid`; fields are zero/empty on access denied."""
+    info: ProcInfo = ProcInfo()
+    info.pid = pid
+    h: int = open_process(pid)
+    if h == 0:
+        return info
+    # executable path and name
+    name_buf: list[u16] = []
+    name_buf.resize(32768)
+    size: list[u32] = [u32(32768)]
+    if QueryFullProcessImageNameW(h, u32(0), name_buf, size) != i32(0):
+        n: int = int(size[0])
+        exe: str = name_buf.decode_utf16(n)
+        info.exe = exe
+        slash: int = exe.rfind("\\")
+        if slash >= 0:
+            info.name = exe[slash + 1:]
+        else:
+            info.name = exe
+    # memory counters
+    pmc: int = mem.alloc(_PMC_SIZE)
+    mem.write_u32(pmc, _PMC_SIZE)
+    if GetProcessMemoryInfo(h, pmc, u32(_PMC_SIZE)) != i32(0):
+        info.memory_bytes = int(mem.read_u64(pmc + _PMC_WORKING_SET_OFS))
+        info.virtual_bytes = int(mem.read_u64(pmc + _PMC_PAGEFILE_OFS))
+    mem.free(pmc)
+    # cpu times
+    ft: int = mem.alloc(32)
+    if GetProcessTimes(h, ft, ft + 8, ft + 16, ft + 24) != i32(0):
+        info.kernel_ms = int(mem.read_u64(ft + 16)) // 10000
+        info.user_ms = int(mem.read_u64(ft + 24)) // 10000
+    mem.free(ft)
+    # parent pid
+    info.parent_pid = _parent_pid_from_handle(h)
+    CloseHandle(h)
+    return info
+
+
+def list_processes() -> list[ProcInfo]:
+    """Snapshots of all running processes.
+
+    Processes that cannot be opened (access denied) are still included with
+    their PID set and all other fields at zero / empty."""
+    pids: list[int] = list_pids()
+    result: list[ProcInfo] = []
+    for pid in pids:
+        result.append(process_info(pid))
+    return result
