@@ -130,7 +130,13 @@ class ProcResult:
                 did not run or the code is unknown
     stdout / stderr   the captured bytes (at most max_output each)
     stdout_truncated / stderr_truncated   more was written than was kept
-    elapsed_ms  wall-clock time from start to end"""
+    elapsed_ms  wall-clock time from start to end
+
+    Added for the Linux adapter (all stay at their defaults on Windows):
+    signal      the signal that ended the child (0 when it exited by itself); `code` is -1 then
+    core_dumped the signal also left a core dump
+    os_error    errno of a failed start (2 = not found, 13 = permission denied...), else 0
+    unix        the result comes from a Unix adapter: status_text() speaks Rust's Unix text"""
 
     started: bool
     error: str
@@ -141,8 +147,16 @@ class ProcResult:
     stdout_truncated: bool
     stderr_truncated: bool
     elapsed_ms: int
+    signal: int
+    core_dumped: bool
+    os_error: int
+    unix: bool
 
     def __init__(self) -> None:
+        self.signal = 0
+        self.core_dumped = False
+        self.os_error = 0
+        self.unix = False
         self.started = False
         self.error = ""
         self.timed_out = False
@@ -164,8 +178,18 @@ class ProcResult:
         return proc_utf8_text(self.stderr)
 
     def status_text(self) -> str:
-        """Rust's Display of an exit status: "exit code: 3", or "exit code:
-        0xc0000005" when the high bit is set."""
+        """Rust's Display of an exit status. Windows: "exit code: 3", or "exit code:
+        0xc0000005" when the high bit is set. Unix: "exit status: 3", or "signal: 9 (SIGKILL)"
+        (+ " (core dumped)")."""
+        if self.unix:
+            if self.signal != 0:
+                t: str = "signal: " + str(self.signal) + " (" + proc_signal_name(self.signal) + ")"
+                if self.core_dumped:
+                    t = t + " (core dumped)"
+                return t
+            if self.code < 0:
+                return "exit status: unknown"
+            return "exit status: " + str(self.code)
         return proc_exit_text(self.code)
 
 
@@ -175,6 +199,14 @@ def proc_exit_text(code: int) -> str:
     if (code & 2147483648) != 0:
         return "exit code: 0x" + proc_hex(code)
     return "exit code: " + str(code)
+
+
+def proc_signal_name(sig: int) -> str:
+    """"SIGKILL" for 9 (Linux numbering); "SIG<n>" for a number without a name."""
+    names: list[str] = ["", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"]
+    if sig > 0 and sig < len(names):
+        return names[sig]
+    return "SIG" + str(sig)
 
 
 def proc_hex(v: int) -> str:
@@ -471,6 +503,65 @@ def proc_env_merge(base: list[str], cmd: ProcCommand) -> list[str]:
     for j in range(n):
         out.append(names[j] + "=" + values[j])
     return out
+
+
+def proc_env_merge_unix(base: list[str], cmd: ProcCommand) -> list[str]:
+    """The child's environment on Unix: like proc_env_merge but names are case
+    sensitive and the result is sorted by the bytes of the name, which is what
+    Rust's std::process hands to execve (a BTreeMap of the caller's environment
+    changed by `env` / `env_remove` / `env_clear`). Entries without `=` and
+    entries with an empty name are dropped, as Rust's env::vars_os does."""
+    names: list[str] = []
+    values: list[str] = []
+    for e in base:
+        at: int = e.find("=")
+        if at > 0:
+            _env_put_exact(names, values, e[:at], e[at + 1:])
+    for i in range(len(cmd.env_kind)):
+        k: int = cmd.env_kind[i]
+        if k == 2:
+            names = []
+            values = []
+        elif k == 1:
+            j: int = _env_find_exact(names, cmd.env_name[i])
+            if j >= 0:
+                names.pop(j)
+                values.pop(j)
+        else:
+            _env_put_exact(names, values, cmd.env_name[i], cmd.env_value[i])
+    n: int = len(names)
+    a: int = 1
+    while a < n:
+        cn: str = names[a]
+        cv: str = values[a]
+        b: int = a - 1
+        while b >= 0 and names[b] > cn:
+            names[b + 1] = names[b]
+            values[b + 1] = values[b]
+            b -= 1
+        names[b + 1] = cn
+        values[b + 1] = cv
+        a += 1
+    out: list[str] = []
+    for j2 in range(n):
+        out.append(names[j2] + "=" + values[j2])
+    return out
+
+
+def _env_find_exact(names: list[str], name: str) -> int:
+    for i in range(len(names)):
+        if names[i] == name:
+            return i
+    return -1
+
+
+def _env_put_exact(names: list[str], values: list[str], name: str, value: str) -> None:
+    i: int = _env_find_exact(names, name)
+    if i >= 0:
+        values[i] = value
+        return
+    names.append(name)
+    values.append(value)
 
 
 def _env_find(names: list[str], name: str) -> int:
@@ -965,6 +1056,19 @@ class ProcBuffer:
             take = room
         for i in range(take):
             self.data.append(int(chunk[i]))
+        self.dropped += n - take
+
+    def add_ints(self, chunk: list[int], n: int) -> None:
+        """Like add, for a chunk held as ints (what tigr-posix reads)."""
+        self.total += n
+        room: int = self.max - len(self.data)
+        if room < 0:
+            room = 0
+        take: int = n
+        if take > room:
+            take = room
+        for i in range(take):
+            self.data.append(chunk[i])
         self.dropped += n - take
 
     def truncated(self) -> bool:

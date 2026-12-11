@@ -1,0 +1,33 @@
+# tests/linux/lookup_runner.tg - what proc_find_program finds for the names Go's exec.LookPath is
+# asked about in tests/golden_go/linux/main.go (`lookup`), with the working directory and PATH set
+# by tests/linux/run_linux.ps1. One line per name, same format.
+#
+#   lookup_runner <fixture dir>
+
+import sys
+from proc_command import ProcLook, LOOK_OK, LOOK_DOT
+from proc_linux import proc_find_program, proc_getenv
+
+
+def main() -> None:
+    a: list[str] = sys.argv
+    dir: str = a[len(a) - 1]
+    names: list[str] = ["tool1", "tool2", "noexec", "dup", "isdir", "link-to-tool1", "dangling", "cwdtool", "nonesuch", "bin1/tool1", "./tool1", "./cwdtool", "bin1/isdir", "../fixture/bin1/tool1", dir + "/bin1/tool1", dir + "/nonesuch", "bin1/", "UPPER", "upper", "a b", "bin2/tool1", "dup2"]
+    path: str = proc_getenv("PATH")
+    for n in names:
+        r: ProcLook = proc_find_program(n, path, False)
+        label: str = n
+        if label.startswith(dir + "/"):
+            label = label[len(dir) + 1:]
+        shown: str = r.path
+        if shown.startswith(dir + "/"):
+            shown = shown[len(dir) + 1:]
+        if r.status == LOOK_OK:
+            print(label + " => " + shown)
+        elif r.status == LOOK_DOT:
+            print(label + " => DOT " + shown)
+        else:
+            print(label + " => NOTFOUND")
+
+
+main()

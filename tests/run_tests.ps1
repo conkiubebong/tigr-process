@@ -5,6 +5,8 @@
 #   1. snapshot parsers:   tests\process_probe.tg (tests\test_proc_stat.tg needs captures made on Linux, see README)
 #   2. sans-IO core:       tests\test_command.tg (quoting, environment, look-up, output bound)
 #   3. spawn adapter:      tests\test_spawn.tg (real child processes: the helper program)
+#   3b. with -Linux (WSL): the core tests as a Linux build, then tests\linux\run_linux.ps1 (the Linux adapter,
+#      which needs the module tigr-posix: -Posix <folder>)
 #   4. golden comparison:  the same tests\cases.txt run by tigr-process, and by Go os/exec and Rust
 #                          std::process (+ wait-timeout), outputs compared line by line. The recorded
 #                          outputs are in tests\golden\; -Go / -Rust run the real Go / Rust drivers
@@ -15,6 +17,7 @@ param(
     [switch]$Rust,
     [switch]$Go,
     [switch]$Linux,
+    [string]$Posix = $(if ($env:TIGR_POSIX) { $env:TIGR_POSIX } else { 'E:\github\tigr-posix' }),
     [switch]$Record
 )
 $ErrorActionPreference = 'Stop'
@@ -100,6 +103,13 @@ foreach ($t in 'test_command', 'test_spawn') {
     if ($lines -notmatch ': passed=\d+ failed=0') { Write-Host "$t did not pass"; $failed++ }
 }
 
+# ---- 3a. the Unix half of the core (no system call: runs here too)
+Write-Host '== test_unix_core'
+Build (Join-Path $PSScriptRoot 'test_unix_core.tg') (Join-Path $work 'test_unix_core.exe')
+$uc = & (Join-Path $work 'test_unix_core.exe')
+$uc | ForEach-Object { Write-Host $_ }
+if ($uc -notmatch ': passed=\d+ failed=0') { Write-Host 'test_unix_core did not pass'; $failed++ }
+
 # ---- 3b. the same core tests on Linux (WSL), when available
 if ($Linux) {
     Write-Host '== test_command on linux-x64 (WSL)'
@@ -110,6 +120,10 @@ if ($Linux) {
     $o = wsl -d Debian -- bash -c "cd '$wslRoot' && ./work/test_command_linux tests/golden/vectors.txt"
     $o | ForEach-Object { Write-Host $_ }
     if ($o -notmatch ': passed=\d+ failed=0') { Write-Host 'linux test_command did not pass'; $failed++ }
+    # the Linux adapter: golden comparison with Go and Rust, look-up, process trees (needs tigr-posix: -Posix)
+    Write-Host '== Linux adapter (tests\linux\run_linux.ps1)'
+    & (Join-Path $PSScriptRoot 'linux\run_linux.ps1') -Daomai $Daomai -Posix $Posix
+    if ($LASTEXITCODE -ne 0) { $failed++ }
 }
 
 # ---- 4. golden comparison

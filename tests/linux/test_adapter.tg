@@ -1,0 +1,279 @@
+# tests/linux/test_adapter.tg - the Linux adapter against real children (sh, sleep, cat, ...).
+# Linux x86-64 build only:  daomai build tests/linux/test_adapter.tg --target=linux-x64 --path . --path tests --path <tigr-posix>
+# What the golden comparison with Go and Rust cannot show: process trees, groups, signals,
+# descriptors, concurrency, limits, timing, performance.
+from testkit import T
+from posix import *
+from posix_proc import *
+from posix_const import *
+from proc_command import ProcCommand, ProcResult, ProcLook, LOOK_OK
+from proc_linux import proc_run, proc_spawn, ProcChild, proc_find_program
+
+
+def sh(script: str) -> ProcCommand:
+    return ProcCommand("/bin/sh").arg("-c").arg(script)
+
+
+def is_gone(pid: int) -> bool:
+    """No such process, or a zombie waiting for its parent."""
+    info: PosixProcInfo = posix_proc_info(pid)
+    if not info.ok:
+        return True
+    return info.state == "Z"
+
+
+def wait_gone(pid: int, ms: int) -> bool:
+    waited: int = 0
+    while waited <= ms:
+        if is_gone(pid):
+            return True
+        posix_sleep_ms(10)
+        waited += 10
+    return False
+
+
+def open_fds() -> int:
+    d: PosixDir = posix_read_dir("/proc/self/fd", False)
+    return len(d.names)
+
+
+def number(r: ProcResult) -> int:
+    s: str = r.out_text().strip()
+    if len(s) == 0:
+        return -1
+    return int(s)
+
+
+def main() -> None:
+    t: T = T("linux_adapter")
+
+    # ---- result fields
+    r: ProcResult = proc_run(sh("echo out; echo err >&2; exit 7"))
+    t.ok("started", r.started)
+    t.eq_int("code", r.code, 7)
+    t.eq_int("signal", r.signal, 0)
+    t.eq_str("status text", r.status_text(), "exit status: 7")
+    t.eq_str("stdout", r.out_text(), "out\n")
+    t.eq_str("stderr", r.err_text(), "err\n")
+    t.ok("not success", not r.success())
+    t.ok("unix flag", r.unix)
+    r = proc_run(sh("kill -SEGV $$"))
+    t.eq_int("signal seg", r.signal, 11)
+    t.eq_int("code of a killed child", r.code, -1)
+    t.ok("signaled is not success", not r.success())
+    t.ok("status text with signal", r.status_text().startswith("signal: 11 (SIGSEGV)"))
+    r = proc_run(ProcCommand("/bin/true"))
+    t.ok("true success", r.success())
+
+    # ---- start failures: Rust's text, the errno of the failure
+    r = proc_run(ProcCommand("/dmv/missing"))
+    t.ok("missing not started", not r.started)
+    t.eq_int("missing errno", r.os_error, ENOENT)
+    t.eq_str("missing text", r.error, "No such file or directory (os error 2)")
+    r = proc_run(ProcCommand("dmv-no-such-program"))
+    t.eq_str("not found text", r.error, "program not found")
+    t.eq_int("not found errno", r.os_error, ENOENT)
+    r = proc_run(ProcCommand("/etc/hostname"))
+    t.eq_int("not executable", r.os_error, EACCES)
+    t.eq_str("not executable text", r.error, "Permission denied (os error 13)")
+    r = proc_run(ProcCommand("/bin/true").current_dir("/dmv/nowhere"))
+    t.eq_int("bad cwd", r.os_error, ENOENT)
+    r = proc_run(ProcCommand(""))
+    t.ok("empty program", not r.started)
+    r = proc_run(ProcCommand("/bin/echo").arg("a\u0000b"))
+    t.ok("NUL in argument refused", not r.started)
+    t.eq_str("NUL text", r.error, "nul byte found in provided data")
+    posix_mkdir("/tmp/dmv-noshebang", 493)
+    fd: int = posix_open("/tmp/dmv-noshebang/script", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 493)
+    posix_write_all(fd, posix_utf8_bytes("echo no shebang\n"))
+    posix_close(fd)
+    posix_chmod("/tmp/dmv-noshebang/script", 493)
+    r = proc_run(ProcCommand("/tmp/dmv-noshebang/script"))
+    t.eq_int("no shebang is ENOEXEC (no shell fallback)", r.os_error, ENOEXEC)
+    posix_unlink("/tmp/dmv-noshebang/script")
+    posix_rmdir("/tmp/dmv-noshebang")
+
+    # ---- no shell: metacharacters are plain arguments
+    r = proc_run(ProcCommand("/bin/echo").arg("$HOME").arg("a;b").arg("*"))
+    t.eq_str("no shell", r.out_text(), "$HOME a;b *\n")
+
+    # ---- output limits
+    c: ProcCommand = sh("yes abcdefg | head -c 3000000")
+    c.max_output = 1000
+    r = proc_run(c)
+    t.eq_int("kept", len(r.stdout), 1000)
+    t.ok("truncated flag", r.stdout_truncated)
+    t.ok("stderr not truncated", not r.stderr_truncated)
+    t.ok("child finished normally", r.success())
+    c = sh("echo a; echo b >&2; echo c")
+    c.merge_stderr = True
+    r = proc_run(c)
+    t.eq_str("merged", r.out_text(), "a\nb\nc\n")
+    t.eq_str("merged stderr empty", r.err_text(), "")
+
+    # ---- timeouts
+    r = proc_run(ProcCommand("/bin/sleep").arg("10").timeout(200))
+    t.ok("timed out", r.timed_out)
+    t.eq_int("killed by SIGKILL", r.signal, 9)
+    t.ok("elapsed >= timeout", r.elapsed_ms >= 200)
+    t.ok("elapsed close to timeout", r.elapsed_ms < 400)
+    r = proc_run(ProcCommand("/bin/sleep").arg("0.05").timeout(5000))
+    t.ok("fast child not timed out", r.success() and not r.timed_out)
+    r = proc_run(sh("echo before; sleep 10").timeout(300))
+    t.ok("output before kill kept", r.out_text() == "before\n" and r.timed_out)
+
+    # ---- process groups and trees
+    r = proc_run(sh("sleep 30 & echo $!; wait").timeout(400))
+    gp: int = number(r)
+    t.ok("grandchild pid printed", gp > 1)
+    t.ok("timed out tree", r.timed_out)
+    t.ok("grandchild killed with the tree", wait_gone(gp, 1000))
+    c = sh("sleep 30 & echo $!; wait").timeout(400)
+    c.kill_tree = False
+    r = proc_run(c)
+    gp2: int = number(r)
+    t.ok("timed out without tree", r.timed_out)
+    t.ok("grandchild survives without kill_tree", not is_gone(gp2))
+    posix_kill(gp2, SIGKILL)
+    t.ok("cleanup", wait_gone(gp2, 1000))
+    # a descendant that left the group (setsid) is still found through /proc
+    r = proc_run(sh("setsid sleep 30 & sleep 0.2; pgrep -n -x sleep; wait").timeout(800))
+    gp3: int = number(r)
+    t.ok("setsid grandchild pid", gp3 > 1)
+    t.ok("session leaver killed", wait_gone(gp3, 1000))
+    # the child is a group leader of its own (kill_tree) or stays in ours
+    mine: int = posix_getpgid(0)
+    r = proc_run(sh("cut -d' ' -f5 /proc/self/stat"))
+    t.ok("own group with kill_tree", number(r) != mine and number(r) > 1)
+    c = sh("cut -d' ' -f5 /proc/self/stat")
+    c.kill_tree = False
+    r = proc_run(c)
+    t.eq_int("caller's group without", number(r), mine)
+
+    # ---- signals the child inherits
+    posix_signal_ignore(SIGPIPE)
+    posix_sigblock([SIGUSR1, SIGUSR2])
+    r = proc_run(sh("grep -E '^(SigBlk|SigIgn)' /proc/self/status | tr -d '\\t'"))
+    t.eq_str("mask and SIGPIPE reset in the child", r.out_text(), "SigBlk:0000000000000000\nSigIgn:0000000000000000\n")
+    posix_sigunblock([SIGUSR1, SIGUSR2])
+    posix_signal_default(SIGPIPE)
+    r = proc_run(sh("yes | head -c 1; echo ' done'"))
+    t.eq_str("SIGPIPE reaches children as a signal", r.out_text() + r.err_text(), "y done\n")
+
+    # ---- descriptors
+    before: int = open_fds()
+    i: int = 0
+    while i < 60:
+        proc_run(ProcCommand("/bin/true"))
+        proc_run(ProcCommand("/bin/cat").input_text("x"))
+        proc_run(ProcCommand("/dmv/missing"))
+        proc_run(ProcCommand("/bin/sleep").arg("5").timeout(1))
+        i += 1
+    t.eq_int("no descriptor leaks", open_fds(), before)
+    w: PosixWait = posix_waitpid(-1, WNOHANG)
+    t.eq_int("no zombies left", w.err, ECHILD)
+
+    # ---- input and output together: 8 MiB in, 8 MiB out through cat
+    chunk: list[int] = []
+    k: int = 0
+    while k < 4096:
+        chunk.append(k & 255)
+        k += 1
+    big: list[int] = []
+    k = 0
+    while k < 2048:
+        for x in chunk:
+            big.append(x)
+        k += 1
+    c = ProcCommand("/bin/cat").input(big)
+    c.max_output = 100000000
+    c.timeout(60000)
+    r = proc_run(c)
+    t.eq_int("echoed length", len(r.stdout), 8388608)
+    same: bool = True
+    k = 0
+    while k < len(r.stdout):
+        if r.stdout[k] != big[k]:
+            same = False
+            break
+        k += 997
+    t.ok("echoed content", same)
+    print("cat 8 MiB round trip: " + str(r.elapsed_ms) + " ms")
+    # a child that exits without reading its input
+    c = ProcCommand("/bin/true").input(big)
+    r = proc_run(c)
+    t.ok("unread input is not an error", r.success())
+
+    # ---- several children at once
+    kids: list[ProcChild] = []
+    n: int = 0
+    while n < 8:
+        kids.append(proc_spawn(sh("sleep 0.3; echo kid" + str(n))))
+        n += 1
+    live: bool = True
+    t0: int = posix_now_ms()
+    while live:
+        live = False
+        for kid in kids:
+            if kid.pump(5):
+                live = True
+    took: int = posix_now_ms() - t0
+    t.ok("8 children in parallel (" + str(took) + " ms)", took < 1200)
+    ok_all: bool = True
+    n = 0
+    for kid2 in kids:
+        if kid2.result().out_text() != "kid" + str(n) + "\n":
+            ok_all = False
+        n += 1
+    t.ok("each child's own output", ok_all)
+
+    # ---- kill() on a running child
+    kc: ProcChild = proc_spawn(ProcCommand("/bin/sleep").arg("30"))
+    t.ok("spawned", kc.running)
+    kc.pump(10)
+    t.ok("still running", kc.running)
+    kc.kill()
+    kc.wait()
+    t.eq_int("killed", kc.result().signal, 9)
+    t.ok("not a timeout", not kc.result().timed_out)
+    t.ok("pump after the end is False", not kc.pump(1))
+
+    # ---- environment really reaches the child, the caller's own is untouched
+    posix_setenv("DMV_PARENT_ONLY", "yes")
+    r = proc_run(ProcCommand("/usr/bin/printenv").arg("DMV_PARENT_ONLY"))
+    t.eq_str("inherited", r.out_text(), "yes\n")
+    r = proc_run(ProcCommand("/usr/bin/printenv").arg("DMV_PARENT_ONLY").env_remove("DMV_PARENT_ONLY"))
+    t.eq_int("removed for the child", r.code, 1)
+    t.eq_str("caller keeps its variable", posix_getenv("DMV_PARENT_ONLY").value, "yes")
+    r = proc_run(ProcCommand("/usr/bin/printenv").arg("DMV_PARENT_ONLY").env_set("OTHER", "1"))
+    t.eq_str("inherited through a changed block", r.out_text(), "yes\n")
+    r = proc_run(ProcCommand("/usr/bin/env").env_clear().env_set("B", "2").env_set("A", "1").env_set("C", "3"))
+    t.eq_str("sorted block", r.out_text(), "A=1\nB=2\nC=3\n")
+    posix_unsetenv("DMV_PARENT_ONLY")
+
+    # ---- look-up
+    l: ProcLook = proc_find_program("sh", "/usr/bin:/bin", False)
+    t.ok("finds sh", l.status == LOOK_OK and (l.path == "/usr/bin/sh" or l.path == "/bin/sh"))
+    t.ok("name with a slash is not searched", proc_find_program("/bin/sh", "", False).status == LOOK_OK)
+    t.ok("empty PATH finds nothing", proc_find_program("sh", "", False).status != LOOK_OK)
+
+    # ---- speed
+    t1: int = posix_now_ms()
+    i = 0
+    while i < 200:
+        proc_run(ProcCommand("/bin/true"))
+        i += 1
+    print("spawn + wait of /bin/true: " + str((posix_now_ms() - t1) * 1000 // 200) + " us each (200 runs)")
+    c = sh("head -c 100000000 /dev/zero")
+    c.max_output = 1000
+    r = proc_run(c)
+    print("100 MB drained and discarded (max_output 1000): " + str(r.elapsed_ms) + " ms")
+    c = sh("head -c 20000000 /dev/zero")
+    c.max_output = 100000000
+    r = proc_run(c)
+    t.eq_int("20 MB captured", len(r.stdout), 20000000)
+    print("20 MB captured: " + str(r.elapsed_ms) + " ms")
+    t.finish()
+
+
+main()

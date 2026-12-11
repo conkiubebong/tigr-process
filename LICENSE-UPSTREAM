@@ -1,5 +1,5 @@
 ================================================================
-Rust standard library, std::process and std::sys::args (library/std/src/sys/process/windows.rs, sys/args/windows.rs), read from rust-lang/rust master of 2026-12. Dual-licensed MIT OR Apache-2.0; the MIT text follows, the Apache-2.0 text is in LICENSE-APACHE.
+Rust standard library, std::process and std::sys::args (library/std/src/sys/process/windows.rs, sys/args/windows.rs; and for proc_linux library/std/src/sys/process/unix/{common,unix}.rs and ExitStatus), read from rust-lang/rust master of 2026-12. Dual-licensed MIT OR Apache-2.0; the MIT text follows, the Apache-2.0 text is in LICENSE-APACHE.
 Source: https://github.com/rust-lang/rust
 ================================================================
 Copyright (c) The Rust Project Contributors
@@ -30,7 +30,7 @@ DEALINGS IN THE SOFTWARE.
 
 
 ================================================================
-Go, os/exec and syscall (src/os/exec/lp_windows.go, lp_unix.go, syscall/exec_windows.go, path/filepath), Go 1.27.4. BSD-3-Clause.
+Go, os/exec and syscall (src/os/exec/lp_windows.go, lp_unix.go, syscall/exec_windows.go, syscall/exec_linux.go, path/filepath), Go 1.27.4. BSD-3-Clause.
 Source: https://go.dev/ (https://github.com/golang/go)
 ================================================================
 Copyright 2009 The Go Authors.

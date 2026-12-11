@@ -1,6 +1,6 @@
 {
   "name": "tigr-process",
-  "description": "Start programs on Windows with Rust and Go exact argument quoting, environment, PATH look-up, bounded output and timeouts (sans-IO core plus Windows adapter), and parse process and host snapshots.",
+  "description": "Start programs on Windows and Linux with Rust and Go exact argument handling, environment, PATH look-up, bounded output, timeouts and process-tree kill (sans-IO core plus Windows and Linux adapters), and parse process and host snapshots.",
   "latest": "v0.2.0",
   "versions": {
     "v0.1.3": {
@@ -19,7 +19,8 @@
   "imports": [
     "process",
     "proc_command",
-    "proc_windows"
+    "proc_windows",
+    "proc_linux"
   ],
   "verified_targets": [
     "windows-x64",

@@ -1,0 +1,82 @@
+# tests/test_unix_core.tg - the Unix half of the sans-IO core: environment block, exit status text,
+# signal names, bounded buffers fed with ints. No system call: runs with `daomai run` on Windows
+# and as a Linux build alike.
+from testkit import T
+from proc_command import ProcCommand, ProcResult, ProcBuffer, proc_env_merge_unix, proc_signal_name, proc_exit_text
+
+
+def main() -> None:
+    t: T = T("unix_core")
+    base: list[str] = ["ZED=1", "alpha=2", "PATH=/usr/bin", "noequals", "=empty", "A=1", "A=dup", "E=", "U=h\u00e9"]
+    c0: ProcCommand = ProcCommand("x")
+    c0.env_set("NEW", "v")
+    m0: list[str] = proc_env_merge_unix(base, c0)
+    # sorted by the bytes of the name, entries without a name or `=` dropped, a later duplicate wins
+    t.eq_str("merge sorted", "|".join(m0), "A=dup|E=|NEW=v|PATH=/usr/bin|U=h\u00e9|ZED=1|alpha=2")
+    c1: ProcCommand = ProcCommand("x")
+    c1.env_remove("PATH")
+    c1.env_remove("not-there")
+    c1.env_set("a", "lower")
+    t.eq_str("remove and case", "|".join(proc_env_merge_unix(base, c1)), "A=dup|E=|U=h\u00e9|ZED=1|a=lower|alpha=2")
+    c2: ProcCommand = ProcCommand("x")
+    c2.env_set("GONE", "1")
+    c2.env_clear()
+    c2.env_set("KEPT", "2")
+    t.eq_str("clear then set", "|".join(proc_env_merge_unix(base, c2)), "KEPT=2")
+    c3: ProcCommand = ProcCommand("x")
+    c3.env_set("X", "1")
+    c3.env_set("X", "2")
+    c3.env_remove("X")
+    c3.env_set("X", "3")
+    t.eq_str("order of operations", "|".join(proc_env_merge_unix(["X=0"], c3)), "X=3")
+    c4: ProcCommand = ProcCommand("x")
+    c4.env_clear()
+    t.eq_int("clear alone", len(proc_env_merge_unix(base, c4)), 0)
+    c5: ProcCommand = ProcCommand("x")
+    c5.env_set("B", "a=b=c")
+    t.eq_str("equals in value", "|".join(proc_env_merge_unix(["Z=1"], c5)), "B=a=b=c|Z=1")
+    big: list[str] = []
+    i: int = 300
+    while i > 0:
+        big.append("V" + str(i) + "=" + str(i))
+        i -= 1
+    sorted_big: list[str] = proc_env_merge_unix(big, ProcCommand("x"))
+    t.eq_int("many entries", len(sorted_big), 300)
+    t.eq_str("many first", sorted_big[0], "V1=1")
+    t.eq_str("many last", sorted_big[299], "V99=99")
+
+    # exit status text (Rust's Display of ExitStatus)
+    r: ProcResult = ProcResult()
+    r.unix = True
+    r.code = 3
+    t.eq_str("exit text", r.status_text(), "exit status: 3")
+    r.code = -1
+    r.signal = 9
+    t.eq_str("signal text", r.status_text(), "signal: 9 (SIGKILL)")
+    r.signal = 11
+    r.core_dumped = True
+    t.eq_str("core text", r.status_text(), "signal: 11 (SIGSEGV) (core dumped)")
+    r.signal = 40
+    r.core_dumped = False
+    t.eq_str("unnamed signal", r.status_text(), "signal: 40 (SIG40)")
+    r2: ProcResult = ProcResult()
+    t.ok("windows text unchanged", r2.status_text() == "exit code: unknown")
+    r2.code = 3221225477
+    t.eq_str("windows high code", r2.status_text(), "exit code: 0xc0000005")
+    t.eq_str("signal name 15", proc_signal_name(15), "SIGTERM")
+    t.eq_str("signal name 0", proc_signal_name(0), "SIG0")
+    t.eq_str("signal name 99", proc_signal_name(99), "SIG99")
+
+    # bounded buffer with int chunks
+    b: ProcBuffer = ProcBuffer(5)
+    b.add_ints([1, 2, 3], 3)
+    b.add_ints([4, 5, 6, 7], 4)
+    t.eq_int("kept", len(b.data), 5)
+    t.eq_int("dropped", b.dropped, 2)
+    t.eq_int("total", b.total, 7)
+    t.ok("truncated", b.truncated())
+    t.eq_int("last kept", b.data[4], 5)
+    t.finish()
+
+
+main()

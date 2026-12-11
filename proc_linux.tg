@@ -1,0 +1,427 @@
+# proc_linux.tg - start a program on Linux and collect what it prints.
+#
+# The Linux adapter for proc_command.tg's sans-IO core, with the API of proc_windows.tg
+# (proc_run, proc_spawn, ProcChild.pump / wait / kill / result). Linux x86-64, built with
+# `daomai build --target linux-x64`; it needs the module tigr-posix (libc through the FFI).
+#
+#   from proc_command import ProcCommand, ProcResult
+#   from proc_linux import proc_run
+#   r = proc_run(ProcCommand("git").arg("--version").timeout(5000))
+#   if r.success(): print(r.out_text())
+#
+# What it does (the design follows Go os/exec and Rust std::process):
+#   * no shell: the program is found like Go's LookPath does (PATH, a hit only in the current
+#     directory is refused) and started with fork + execve (tigr-posix `posix_spawn_process`);
+#     an exec failure comes back through a close-on-exec pipe, so `r.started` is False and
+#     `r.os_error` / `r.error` say why, exactly as Rust's `spawn()` returns Err;
+#   * argv[0] is the program name as given (Go's Cmd.Args[0], Rust's arg0);
+#   * the environment is the caller's, changed by env_set / env_remove / env_clear. When nothing
+#     was changed the child simply inherits it; when something was, the block is sorted by name
+#     like Rust's (the caller's own environment is never touched);
+#   * standard output and error come through pipes drained while the child runs, with a bound
+#     (`max_output`) so a chatty child cannot use up memory or block; the surplus is read and
+#     thrown away; `merge_stderr` gives the child one pipe for both (interleaved);
+#   * standard input is /dev/null, or a pipe fed in small pieces while the output is drained, so
+#     a large input and a large output cannot deadlock; a child that stops reading early just
+#     ends the feeding (SIGPIPE is ignored in the caller for this, as Rust's runtime does);
+#   * a timeout ends the child with SIGKILL; with `kill_tree` (the default) the child leads a
+#     process group of its own and every descendant, even one that changed group, is killed
+#     with it. A normal exit never kills anything, so a daemon the program starts keeps running;
+#   * the exit status is exact: `code` for an exit, `signal` (and `core_dumped`) for a death by
+#     signal, `status_text()` prints Rust's "exit status: 3" / "signal: 9 (SIGKILL)".
+#
+# Because the child leads its own process group (kill_tree), it is no longer in the terminal's
+# foreground group: Ctrl-C at the terminal does not reach it, and it cannot read the terminal.
+# Pass `kill_tree` False (cmd.kill_tree = False) to keep the caller's group.
+#
+# The program is single-threaded: proc_run blocks until the child ends or its timeout passes,
+# waiting on its pipes with poll(2) (it wakes at once when output arrives or the child closes
+# its end, and re-checks the child at least every 50 ms). For several children at once use
+# proc_spawn and call pump() on each in turn.
+
+from posix import *
+from posix_proc import *
+from posix_const import *
+from proc_command import ProcCommand, ProcResult, ProcBuffer, ProcLook, ProcLookPlan, LOOK_OK, LOOK_DOT, LOOK_NOT_FOUND, LOOK_INVALID, proc_look_plan_unix, proc_look_resolve, proc_env_merge_unix, proc_has_nul, proc_clean_path, proc_join, proc_is_abs, proc_split_list
+
+# ------------------------------------------------------------------- environment
+
+# 1 = start children with the fork path of tigr-posix instead of posix_spawn (see proc_use_fork)
+_FORK: list[int] = [0]
+
+def proc_use_fork(on: bool) -> None:
+    """Choose how children are started: False (the default) uses libc posix_spawn, True the fork
+    path of tigr-posix. Both give the same results; the fork path copies the page tables of the
+    caller (slower for a big heap) and exists for tests and for systems whose libc lacks
+    posix_spawn_file_actions_addchdir_np."""
+    if on:
+        _FORK[0] = 1
+    else:
+        _FORK[0] = 0
+
+def proc_getenv(name: str) -> str:
+    """The caller's environment variable, "" when unset."""
+    return posix_getenv(name).value
+
+def proc_parent_env() -> list[str]:
+    """The caller's environment as "NAME=value" entries."""
+    return posix_environ()
+
+# --------------------------------------------------------------------- look-up
+
+def _is_executable_file(path: str) -> bool:
+    """Go's findExecutable: not a directory, and executable by this user."""
+    st: PosixStat = posix_stat(path)
+    if st.err != 0 or st.is_dir():
+        return False
+    if (st.mode & 73) == 0:
+        return False
+    return posix_access(path, X_OK) == 0
+
+def proc_find_program(program: str, path_value: str, allow_dot: bool) -> ProcLook:
+    """Where `program` is, by Go's LookPath rules on Unix: a name with a slash is used as it
+    is; any other name is searched in the PATH entries ("" means "."); a hit relative to the
+    current directory is LOOK_DOT unless `allow_dot`, which makes it LOOK_OK."""
+    plan: ProcLookPlan = proc_look_plan_unix(program, path_value)
+    full: list[str] = []
+    cwd: str = ""
+    for c in plan.cand:
+        if _is_executable_file(c):
+            if proc_is_abs(c, False):
+                full.append(proc_clean_path(c, False))
+            else:
+                if cwd == "":
+                    cwd = posix_getcwd().value
+                full.append(proc_clean_path(proc_join(cwd, c, False), False))
+        else:
+            full.append("")
+    r: ProcLook = proc_look_resolve(plan, full)
+    if r.status == LOOK_DOT and allow_dot:
+        r.status = LOOK_OK
+        r.error = ""
+    return r
+
+# ----------------------------------------------------------------------- spawn
+
+class ProcChild:
+    """A running child. Call pump() until it returns False, then result().
+
+    pump(wait_ms) feeds the input, drains the pipes (waiting up to `wait_ms` for something
+    to happen), reaps the child when it has ended and applies the timeout; it returns True
+    while the child still runs."""
+
+    result_value: ProcResult
+    pid: int
+    out_read: int
+    err_read: int
+    in_write: int
+    in_data: list[int]
+    in_pos: int
+    out_buf: ProcBuffer
+    err_buf: ProcBuffer
+    start_ms: int
+    deadline_ms: int
+    has_deadline: bool
+    kill_tree: bool
+    running: bool
+    timed_out: bool
+
+    def __init__(self) -> None:
+        self.result_value = ProcResult()
+        self.result_value.unix = True
+        self.pid = 0
+        self.out_read = -1
+        self.err_read = -1
+        self.in_write = -1
+        self.in_data = []
+        self.in_pos = 0
+        self.out_buf = ProcBuffer(0)
+        self.err_buf = ProcBuffer(0)
+        self.start_ms = 0
+        self.deadline_ms = 0
+        self.has_deadline = False
+        self.kill_tree = True
+        self.running = False
+        self.timed_out = False
+
+    def _read_pipe(self, fd: int, into: ProcBuffer) -> int:
+        """Read what waits in one pipe (until it is empty, at most 1 MiB per call so that other
+        children get their turn): the byte count read. A closed or failed pipe is closed here."""
+        total: int = 0
+        while total < 1048576:
+            room: int = into.max - len(into.data)
+            if room < 0:
+                room = 0
+            r: int = posix_read_keep(fd, into.data, 65536, room)
+            if r > 0:
+                kept: int = r
+                if kept > room:
+                    kept = room
+                into.total += r
+                into.dropped += r - kept
+                total += r
+                continue
+            if r == 0:
+                return -1 - total
+            break
+        return total
+
+    def _drain(self) -> int:
+        """Move waiting output into the buffers; the number of bytes moved."""
+        moved: int = 0
+        if self.out_read >= 0:
+            n: int = self._read_pipe(self.out_read, self.out_buf)
+            if n < 0:
+                moved += -1 - n
+                posix_close(self.out_read)
+                self.out_read = -1
+            else:
+                moved += n
+        if self.err_read >= 0:
+            m: int = self._read_pipe(self.err_read, self.err_buf)
+            if m < 0:
+                moved += -1 - m
+                posix_close(self.err_read)
+                self.err_read = -1
+            else:
+                moved += m
+        return moved
+
+    def _feed(self) -> None:
+        """Write the next piece of the input, if the pipe takes it."""
+        if self.in_write < 0:
+            return
+        if self.in_pos >= len(self.in_data):
+            posix_close(self.in_write)
+            self.in_write = -1
+            return
+        take: int = len(self.in_data) - self.in_pos
+        if take > 65536:
+            take = 65536
+        r: int = posix_write(self.in_write, self.in_data, self.in_pos, take)
+        if r > 0:
+            self.in_pos += r
+            if self.in_pos >= len(self.in_data):
+                posix_close(self.in_write)
+                self.in_write = -1
+        elif r != -EAGAIN:
+            # EPIPE (the child stopped reading) or another failure: stop feeding
+            posix_close(self.in_write)
+            self.in_write = -1
+
+    def kill(self) -> None:
+        """End the child with SIGKILL (and, with kill_tree, all its descendants)."""
+        if not self.running:
+            return
+        if self.kill_tree:
+            posix_kill_tree(self.pid, SIGKILL)
+            posix_killpg(self.pid, SIGKILL)
+        posix_kill(self.pid, SIGKILL)
+
+    def pump(self, wait_ms: int) -> bool:
+        if not self.running:
+            return False
+        moved: int = self._drain()
+        self._feed()
+        w: PosixWait = posix_waitpid(self.pid, WNOHANG)
+        if w.pid == self.pid or w.err == ECHILD:
+            self._finish(w)
+            return False
+        now: int = posix_now_ms()
+        if self.has_deadline and now >= self.deadline_ms:
+            self.kill()
+            self.timed_out = True
+            self._finish(posix_waitpid(self.pid, 0))
+            return False
+        if moved > 0:
+            return True
+        # nothing to do right now: sleep in poll until a pipe has data / hangs up, the input pipe
+        # can take more, or the time slice (or the deadline) is over
+        slice_ms: int = wait_ms
+        if slice_ms > 50:
+            slice_ms = 50
+        if self.has_deadline and self.deadline_ms - now < slice_ms:
+            slice_ms = self.deadline_ms - now
+        if slice_ms < 0:
+            slice_ms = 0
+        fds: list[int] = []
+        ev: list[int] = []
+        if self.out_read >= 0:
+            fds.append(self.out_read)
+            ev.append(POLLIN)
+        if self.err_read >= 0:
+            fds.append(self.err_read)
+            ev.append(POLLIN)
+        if self.in_write >= 0:
+            fds.append(self.in_write)
+            ev.append(POLLOUT)
+        if len(fds) == 0:
+            # every pipe is closed: the child is about to be reapable, look again very soon
+            if slice_ms > 0:
+                posix_sleep_ns(200000)
+            return True
+        rev: list[int] = []
+        for i in range(len(fds)):
+            rev.append(0)
+        posix_poll(fds, ev, rev, slice_ms)
+        return True
+
+    def _finish(self, w: PosixWait) -> None:
+        rounds: int = 0
+        while self._drain() > 0 and rounds < 64:
+            rounds += 1
+        r: ProcResult = self.result_value
+        if w.exited:
+            r.code = w.code
+        elif w.signaled:
+            r.code = -1
+            r.signal = w.signal
+            r.core_dumped = w.core
+        r.timed_out = self.timed_out
+        r.elapsed_ms = posix_now_ms() - self.start_ms
+        r.stdout = self.out_buf.data
+        r.stdout_truncated = self.out_buf.truncated()
+        r.stderr = self.err_buf.data
+        r.stderr_truncated = self.err_buf.truncated()
+        self.running = False
+        self._close()
+
+    def _close(self) -> None:
+        if self.out_read >= 0:
+            posix_close(self.out_read)
+            self.out_read = -1
+        if self.err_read >= 0:
+            posix_close(self.err_read)
+            self.err_read = -1
+        if self.in_write >= 0:
+            posix_close(self.in_write)
+            self.in_write = -1
+
+    def result(self) -> ProcResult:
+        """The outcome. While the child still runs it is the partial state."""
+        return self.result_value
+
+    def wait(self) -> ProcResult:
+        """Block until the child ends (or its timeout kills it)."""
+        while self.pump(50):
+            pass
+        return self.result_value
+
+def _fail(msg: str, os_error: int) -> ProcChild:
+    c: ProcChild = ProcChild()
+    c.result_value.error = msg
+    c.result_value.os_error = os_error
+    return c
+
+def proc_spawn(cmd: ProcCommand) -> ProcChild:
+    """Start the program. The returned child has `result().started` False and an `error` (and
+    `os_error`) when it could not be started."""
+    # 1. find the program
+    env_changed: bool = len(cmd.env_kind) > 0
+    merged: list[str] = []
+    path_value: str = proc_getenv("PATH")
+    if env_changed:
+        merged = proc_env_merge_unix(posix_environ(), cmd)
+        path_value = ""
+        for e in merged:
+            if e.startswith("PATH="):
+                path_value = e[5:]
+    if cmd.program == "" or proc_has_nul(cmd.program):
+        return _fail("program path has no file name", EINVAL)
+    for a in cmd.args:
+        if proc_has_nul(a):
+            return _fail("nul byte found in provided data", EINVAL)
+    if cmd.cwd != "" and proc_has_nul(cmd.cwd):
+        return _fail("nul byte found in provided data", EINVAL)
+    for k in range(len(cmd.env_kind)):
+        if proc_has_nul(cmd.env_name[k]) or proc_has_nul(cmd.env_value[k]):
+            return _fail("nul byte found in provided data", EINVAL)
+    program: str = cmd.program
+    if "/" not in cmd.program:
+        look: ProcLook = proc_find_program(cmd.program, path_value, False)
+        if look.status != LOOK_OK:
+            if look.status == LOOK_DOT:
+                return _fail(look.error, EACCES)
+            return _fail("program not found", ENOENT)
+        program = look.path
+    # 2. what the child gets
+    sp: PosixSpawn = PosixSpawn(program)
+    sp.argv.append(cmd.program)
+    for a2 in cmd.args:
+        sp.argv.append(a2)
+    if env_changed:
+        sp.use_env = True
+        sp.envp = merged
+    sp.cwd = cmd.cwd
+    sp.new_pgroup = cmd.kill_tree
+    sp.use_fork = _FORK[0] == 1
+    child: ProcChild = ProcChild()
+    child.kill_tree = cmd.kill_tree
+    child.out_buf = ProcBuffer(cmd.max_output)
+    child.err_buf = ProcBuffer(cmd.max_output)
+    # 3. descriptors for the child's standard streams (all close-on-exec; the child's copies
+    #    are made by dup3 in the child)
+    to_close: list[int] = []
+    feed: bool = cmd.has_stdin and len(cmd.stdin) > 0
+    if feed:
+        pi: PosixPipe = posix_pipe2(O_CLOEXEC)
+        if pi.err != 0:
+            return _fail(posix_error_text(pi.err), pi.err)
+        sp.stdin_fd = pi.read_fd
+        to_close.append(pi.read_fd)
+        child.in_write = pi.write_fd
+        posix_set_nonblock(pi.write_fd, True)
+        child.in_data = cmd.stdin
+        # writing to a pipe whose reader has gone must be an error, not a fatal signal
+        posix_signal_ignore(SIGPIPE)
+    else:
+        nul: int = posix_open("/dev/null", O_RDONLY | O_CLOEXEC, 0)
+        if nul < 0:
+            child._close()
+            return _fail(posix_error_text(-nul), -nul)
+        sp.stdin_fd = nul
+        to_close.append(nul)
+    po: PosixPipe = posix_pipe2(O_CLOEXEC)
+    if po.err != 0:
+        for h in to_close:
+            posix_close(h)
+        child._close()
+        return _fail(posix_error_text(po.err), po.err)
+    child.out_read = po.read_fd
+    posix_set_nonblock(po.read_fd, True)
+    to_close.append(po.write_fd)
+    sp.stdout_fd = po.write_fd
+    sp.stderr_fd = po.write_fd
+    if not cmd.merge_stderr:
+        pe: PosixPipe = posix_pipe2(O_CLOEXEC)
+        if pe.err != 0:
+            for h2 in to_close:
+                posix_close(h2)
+            child._close()
+            return _fail(posix_error_text(pe.err), pe.err)
+        child.err_read = pe.read_fd
+        posix_set_nonblock(pe.read_fd, True)
+        to_close.append(pe.write_fd)
+        sp.stderr_fd = pe.write_fd
+    # 4. start
+    started: PosixSpawned = posix_spawn_process(sp)
+    for h3 in to_close:
+        posix_close(h3)
+    if started.err != 0:
+        child._close()
+        return _fail(posix_error_text(started.err), started.err)
+    child.pid = started.pid
+    child.start_ms = posix_now_ms()
+    if cmd.timeout_ms >= 0:
+        child.has_deadline = True
+        child.deadline_ms = child.start_ms + cmd.timeout_ms
+    child.result_value.started = True
+    child.running = True
+    return child
+
+def proc_run(cmd: ProcCommand) -> ProcResult:
+    """Run to the end: start, collect the output, wait, apply the timeout."""
+    child: ProcChild = proc_spawn(cmd)
+    if not child.running:
+        return child.result_value
+    return child.wait()

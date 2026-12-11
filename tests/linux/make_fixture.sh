@@ -1,0 +1,20 @@
+#!/bin/sh
+# Builds the look-up fixture of tests/linux: $1 is the directory (created fresh).
+set -e
+d="$1"
+rm -rf "$d"
+mkdir -p "$d/bin1/isdir" "$d/bin2" "$d/UPPER"
+printf '#!/bin/sh\necho tool1 in bin1\n' > "$d/bin1/tool1"; chmod 755 "$d/bin1/tool1"
+printf '#!/bin/sh\necho dup in bin1\n' > "$d/bin1/dup"; chmod 755 "$d/bin1/dup"
+printf '#!/bin/sh\necho dup in bin2\n' > "$d/bin2/dup"; chmod 755 "$d/bin2/dup"
+printf '#!/bin/sh\necho tool2\n' > "$d/bin2/tool2"; chmod 755 "$d/bin2/tool2"
+printf '#!/bin/sh\necho tool1 in bin2\n' > "$d/bin2/tool1"; chmod 755 "$d/bin2/tool1"
+printf 'data\n' > "$d/bin2/noexec"; chmod 644 "$d/bin2/noexec"
+printf 'data\n' > "$d/bin1/noexec"; chmod 644 "$d/bin1/noexec"
+mkdir -p "$d/bin2/isdir"
+printf '#!/bin/sh\necho cwd\n' > "$d/cwdtool"; chmod 755 "$d/cwdtool"
+printf '#!/bin/sh\necho cwd tool1\n' > "$d/tool1"; chmod 755 "$d/tool1"
+ln -s tool1 "$d/bin1/link-to-tool1"
+ln -s no-such-target "$d/bin1/dangling"
+printf '#!/bin/sh\n' > "$d/bin1/upper"; chmod 755 "$d/bin1/upper"
+printf '#!/bin/sh\n' > "$d/bin1/a b"; chmod 755 "$d/bin1/a b"
