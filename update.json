@@ -1,0 +1,20 @@
+{
+  "name": "tigr-process",
+  "description": "Pure Tigr parsers for bounded Linux, Windows and macOS process snapshots.",
+  "imports": [
+    "process"
+  ],
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ],
+  "latest": "v0.1.3",
+  "versions": {
+    "v0.1.3": {
+      "url": "https://github.com/conkiubebong/tigr-process/releases/download/v0.1.3/tigr-process-v0.1.3.zip",
+      "sha256": "3eace76ec0c9e88fbc7b891d9b884513de28b110a1a5456168b48a865a13ac8e",
+      "date": "2026-12-11",
+      "dependencies": {}
+    }
+  }
+}

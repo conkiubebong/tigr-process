@@ -1,0 +1,26 @@
+import sys
+from process import ProcessSnapshot, parse_meminfo, parse_proc_stat, parse_proc_status, merge_snapshots, parse_tasklist_csv, parse_macos_ps
+
+
+def main() -> int:
+    process: ProcessSnapshot = parse_proc_status("Pid: 1234\nVmRSS: 2048 kB\nVmSize: 4096 kB\n")
+    if process.pid != 1234 or process.rss_bytes != 2048 * 1024 or process.virtual_bytes != 4096 * 1024:
+        return 1
+    cpu: ProcessSnapshot = parse_proc_stat("1234 (tigr) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15")
+    if cpu.pid != 1234 or cpu.cpu_ticks != 23:
+        return 2
+    host: ProcessSnapshot = parse_meminfo("MemTotal:       8192 kB\nMemAvailable:   4096 kB\n")
+    combined: ProcessSnapshot = merge_snapshots(process, host)
+    if combined.total_bytes != 8192 * 1024 or combined.available_bytes != 4096 * 1024:
+        return 3
+    windows: ProcessSnapshot = parse_tasklist_csv('"DaoMai.exe","4321","Console","1","12,288 K"\n', "daomai.exe")
+    if windows.pid != 4321 or windows.process_name != "DaoMai.exe" or windows.rss_bytes != 12288 * 1024:
+        return 4
+    macos: ProcessSnapshot = parse_macos_ps(" 4321 8192 /Applications/DaoMai.app/Contents/MacOS/DaoMai\n", "/Applications/DaoMai.app/Contents/MacOS/DaoMai")
+    if macos.pid != 4321 or macos.rss_bytes != 8192 * 1024:
+        return 5
+    print("Process parser validation passed")
+    return 0
+
+
+sys.exit(main())

@@ -1,0 +1,243 @@
+"""Bounded process and host-metrics parsers inspired by sysinfo and gopsutil.
+
+The module deliberately separates parsing from platform acquisition. A caller
+supplies a bounded snapshot captured by its platform adapter; malformed or
+missing fields remain explicit instead of being guessed.
+"""
+
+
+class ProcessSnapshot:
+    """Parsed process and host counters; zero means the field was unavailable."""
+
+    pid: int
+    rss_bytes: int
+    virtual_bytes: int
+    cpu_ticks: int
+    available_bytes: int
+    total_bytes: int
+    error_line: int
+    process_name: str
+
+    def __init__(self) -> None:
+        self.pid = 0
+        self.rss_bytes = 0
+        self.virtual_bytes = 0
+        self.cpu_ticks = 0
+        self.available_bytes = 0
+        self.total_bytes = 0
+        self.error_line = 0
+        self.process_name = ""
+
+
+def _decimal(text: str) -> int:
+    """Parse a non-negative decimal value, returning zero on malformed input."""
+    value: int = 0
+    if text == "":
+        return 0
+    for char in text:
+        digit: int = ord(char) - 48
+        if digit < 0 or digit > 9 or value > 922337203685477580:
+            return 0
+        value = value * 10 + digit
+    return value
+
+
+def _bytes_value(text: str, unit: str) -> int:
+    """Convert a decimal value and a known unit to bytes with overflow bounds."""
+    value: int = _decimal(text)
+    multiplier: int = 1
+    if unit == "kB" or unit == "KB":
+        multiplier = 1024
+    elif unit == "MB" or unit == "MiB":
+        multiplier = 1024 * 1024
+    elif unit == "GB" or unit == "GiB":
+        multiplier = 1024 * 1024 * 1024
+    if value == 0 or value > 9223372036854775807 // multiplier:
+        return 0
+    return value * multiplier
+
+
+def _field(line: str) -> list[str]:
+    """Split one bounded key/value line on whitespace and a single colon."""
+    colon: int = line.find(":")
+    if colon >= 0:
+        line = line[colon + 1:].strip()
+    raw: list[str] = line.split(" ")
+    result: list[str] = []
+    for token in raw:
+        if token != "":
+            result.append(token)
+    return result
+
+
+def parse_proc_status(source: str) -> ProcessSnapshot:
+    """Parse Linux ``/proc/self/status``-style text without opening files."""
+    result: ProcessSnapshot = ProcessSnapshot()
+    lines: list[str] = source.split("\n")
+    for raw in lines:
+        line: str = raw.strip()
+        if line.startswith("Pid:"):
+            parts: list[str] = _field(line)
+            if len(parts) == 1:
+                result.pid = _decimal(parts[0])
+        elif line.startswith("VmRSS:"):
+            parts = _field(line)
+            if len(parts) >= 1:
+                unit: str = parts[1] if len(parts) > 1 else ""
+                result.rss_bytes = _bytes_value(parts[0], unit)
+        elif line.startswith("VmSize:"):
+            parts = _field(line)
+            if len(parts) >= 1:
+                unit = parts[1] if len(parts) > 1 else ""
+                result.virtual_bytes = _bytes_value(parts[0], unit)
+    return result
+
+
+def parse_proc_stat(source: str) -> ProcessSnapshot:
+    """Parse the numeric CPU counters from Linux ``/proc/self/stat`` text."""
+    result: ProcessSnapshot = ProcessSnapshot()
+    fields: list[str] = _field(source)
+    if len(fields) >= 16:
+        result.pid = _decimal(fields[0])
+        user_ticks: int = _decimal(fields[13])
+        system_ticks: int = _decimal(fields[14])
+        result.cpu_ticks = user_ticks + system_ticks
+    return result
+
+
+def parse_meminfo(source: str) -> ProcessSnapshot:
+    """Parse ``MemTotal`` and ``MemAvailable`` from Linux ``/proc/meminfo``."""
+    result: ProcessSnapshot = ProcessSnapshot()
+    lines: list[str] = source.split("\n")
+    for raw in lines:
+        line: str = raw.strip()
+        if line.startswith("MemTotal:") or line.startswith("MemAvailable:"):
+            parts: list[str] = _field(line)
+            if len(parts) == 0:
+                continue
+            unit: str = parts[1] if len(parts) > 1 else "kB"
+            value: int = _bytes_value(parts[0], unit)
+            if line.startswith("MemTotal:"):
+                result.total_bytes = value
+            else:
+                result.available_bytes = value
+    return result
+
+
+def merge_snapshots(process: ProcessSnapshot, host: ProcessSnapshot) -> ProcessSnapshot:
+    """Combine process and host fields without overwriting known values."""
+    result: ProcessSnapshot = ProcessSnapshot()
+    result.pid = process.pid
+    result.rss_bytes = process.rss_bytes
+    result.virtual_bytes = process.virtual_bytes
+    result.cpu_ticks = process.cpu_ticks
+    result.available_bytes = host.available_bytes
+    result.total_bytes = host.total_bytes
+    result.error_line = process.error_line if process.error_line != 0 else host.error_line
+    result.process_name = process.process_name
+    return result
+
+
+class _CsvField:
+    """One CSV field and the offset of the next field."""
+
+    value: str
+    next_offset: int
+
+    def __init__(self, value: str, next_offset: int) -> None:
+        self.value = value
+        self.next_offset = next_offset
+
+
+def _csv_field(line: str, start: int) -> _CsvField:
+    """Read one quoted or unquoted CSV field and return its end offset."""
+    if start >= len(line):
+        return _CsvField("", start)
+    quoted: bool = line[start] == '"'
+    index: int = start + 1 if quoted else start
+    value: str = ""
+    while index < len(line):
+        char: str = line[index]
+        if quoted and char == '"':
+            if index + 1 < len(line) and line[index + 1] == '"':
+                value += '"'
+                index += 2
+                continue
+            index += 1
+            break
+        if not quoted and char == ',':
+            break
+        value += char
+        index += 1
+    while index < len(line) and line[index] != ',':
+        index += 1
+    if index < len(line):
+        index += 1
+    return _CsvField(value, index)
+
+
+def _memory_kb(text: str) -> int:
+    """Parse the numeric part of a tasklist memory field."""
+    digits: str = ""
+    for char in text:
+        if char >= "0" and char <= "9":
+            digits += char
+    return _decimal(digits)
+
+
+def parse_tasklist_csv(source: str, wanted_name: str = "") -> ProcessSnapshot:
+    """Parse bounded ``tasklist /FO CSV`` output without executing a command."""
+    result: ProcessSnapshot = ProcessSnapshot()
+    lines: list[str] = source.split("\n")
+    for raw in lines:
+        line: str = raw.strip()
+        if line == "" or not line.startswith('"'):
+            continue
+        fields: list[str] = []
+        offset: int = 0
+        for _ in range(5):
+            field: _CsvField = _csv_field(line, offset)
+            fields.append(field.value)
+            offset = field.next_offset
+        if wanted_name != "" and fields[0].lower() != wanted_name.lower():
+            continue
+        pid: int = _decimal(fields[1])
+        if pid == 0:
+            continue
+        result.pid = pid
+        result.process_name = fields[0]
+        result.rss_bytes = _memory_kb(fields[4]) * 1024
+        return result
+    return result
+
+
+def _space_parts(line: str) -> list[str]:
+    """Split a bounded whitespace-separated process line."""
+    raw: list[str] = line.split(" ")
+    result: list[str] = []
+    for token in raw:
+        if token != "":
+            result.append(token)
+    return result
+
+
+def parse_macos_ps(source: str, wanted_name: str = "") -> ProcessSnapshot:
+    """Parse ``ps -axo pid=,rss=,comm=`` text without running ``ps``."""
+    result: ProcessSnapshot = ProcessSnapshot()
+    lines: list[str] = source.split("\n")
+    for raw in lines:
+        parts: list[str] = _space_parts(raw.strip())
+        if len(parts) < 3:
+            continue
+        pid: int = _decimal(parts[0])
+        rss_kb: int = _decimal(parts[1])
+        if pid == 0 or rss_kb == 0:
+            continue
+        name: str = parts[2]
+        if wanted_name != "" and name.lower() != wanted_name.lower():
+            continue
+        result.pid = pid
+        result.process_name = name
+        result.rss_bytes = rss_kb * 1024
+        return result
+    return result
