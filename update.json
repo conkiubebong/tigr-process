@@ -26,9 +26,11 @@
     "process",
     "proc_command",
     "proc_windows",
-    "proc_linux"
+    "proc_linux",
+    "proc_win_list"
   ],
   "verified_targets": [
-    "windows-x64"
+    "windows-x64",
+    "linux-x64"
   ]
 }
