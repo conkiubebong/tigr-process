@@ -10,6 +10,20 @@ Platform adapters capture text such as Linux `/proc/self/status`,
 those commands itself.
 Unavailable or unparsed numeric fields remain `0`. Treat a zero value as ambiguous when zero is also a valid measurement.
 
+## Capabilities
+
+Install `tigr-process` with `daomai install tigr-process` and import `process`. There are no external module dependencies. Release verification covers Windows x64 and Linux x64.
+
+| Task | Public API | Source |
+| --- | --- | --- |
+| Read process ID and resident or virtual memory from Linux status text | `parse_proc_status`, `ProcessSnapshot` | `process.tg` |
+| Read user plus system CPU ticks and merge host memory totals | `parse_proc_stat`, `parse_meminfo`, `merge_snapshots` | `process.tg` |
+| Find a matching process name or PID in a captured Windows or macOS listing | `parse_tasklist_csv`, `parse_macos_ps` | `process.tg` |
+
+Pass captured text from the application. The Linux `stat` parser expects a single-token command name. A zero numeric field can indicate missing data. macOS parsing is tested using fixture text.
+
+## Install and example
+
 ```sh
 daomai install tigr-process
 ```
