@@ -23,11 +23,7 @@
     }
   },
   "imports": [
-    "process",
-    "proc_command",
-    "proc_windows",
-    "proc_linux",
-    "proc_win_list"
+    "tigr_process"
   ],
   "verified_targets": [
     "windows-x64",
