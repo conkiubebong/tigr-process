@@ -17,10 +17,10 @@ Install `tigr-process` with `daomai install tigr-process` and import `process`. 
 | Task | Public API | Source |
 | --- | --- | --- |
 | Read process ID and resident or virtual memory from Linux status text | `parse_proc_status`, `ProcessSnapshot` | `process.tg` |
-| Read user plus system CPU ticks and merge host memory totals | `parse_proc_stat`, `parse_meminfo`, `merge_snapshots` | `process.tg` |
+| Read the full Linux command name and CPU ticks, and merge host memory totals | `parse_proc_stat`, `parse_meminfo`, `merge_snapshots` | `process.tg` |
 | Find a matching process name or PID in a captured Windows or macOS listing | `parse_tasklist_csv`, `parse_macos_ps` | `process.tg` |
 
-Pass captured text from the application. The Linux `stat` parser expects a single-token command name. A zero numeric field can indicate missing data. macOS parsing is tested using fixture text.
+Pass captured text from the application. From the current source, Linux `stat` accepts names containing whitespace, colons and parentheses. It reports zero for missing or out-of-range counters. Windows and macOS RSS conversions guard the KiB-to-byte multiplication. A zero numeric field can indicate missing data. macOS parsing is tested using fixture text.
 
 ## Install and example
 
@@ -60,13 +60,13 @@ Import each symbol with `from process import <name>`.
 | --- | --- |
 | `ProcessSnapshot()` | Create an empty snapshot with `pid`, `process_name`, resident and virtual memory in bytes, CPU ticks, total and available host memory in bytes, and `error_line`. |
 | `parse_proc_status(source)` | Read `Pid`, `VmRSS` and `VmSize` from Linux status text. |
-| `parse_proc_stat(source)` | Read PID and add user and system CPU ticks. The parser splits on whitespace, so use stat records with a single-token process name. |
+| `parse_proc_stat(source)` | Read PID and the complete parenthesized command name, then add user and system CPU ticks if both values and their sum fit a signed integer. |
 | `parse_meminfo(source)` | Read `MemTotal` and `MemAvailable` and return byte counts. |
 | `merge_snapshots(process, host)` | Combine process identity and counters from the first argument with host memory fields from the second. Prefer the first nonzero `error_line`. |
 | `parse_tasklist_csv(source, wanted_name="")` | Read PID, process name and resident bytes from the first matching Windows CSV row. An empty filter accepts any name. |
 | `parse_macos_ps(source, wanted_name="")` | Read PID, command name and resident bytes from the first matching macOS snapshot row. An empty filter accepts any name. |
 
-Release verification covers Windows x64 and Linux x64. macOS snapshot parsing is exercised with fixture text on those hosts.
+Release verification covers Windows x64 and Linux x64. macOS snapshot parsing is exercised with fixture text on those hosts. To verify current-source Linux `stat` parsing, run `python3 tests/reference_proc_stat.py SCRATCH_DIR` on Linux and pass that directory to `tests/test_proc_stat.tg`. The fixture captures only its own process.
 
 
 ## Module map

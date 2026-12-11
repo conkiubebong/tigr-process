@@ -7,10 +7,10 @@ Install `tigr-process` with `daomai install tigr-process` and import `process`. 
 | Task | Public API | Source |
 | --- | --- | --- |
 | Read process ID and resident or virtual memory from Linux status text | `parse_proc_status`, `ProcessSnapshot` | `process.tg` |
-| Read user plus system CPU ticks and merge host memory totals | `parse_proc_stat`, `parse_meminfo`, `merge_snapshots` | `process.tg` |
+| Read the full Linux command name and CPU ticks, and merge host memory totals | `parse_proc_stat`, `parse_meminfo`, `merge_snapshots` | `process.tg` |
 | Find a matching process name or PID in a captured Windows or macOS listing | `parse_tasklist_csv`, `parse_macos_ps` | `process.tg` |
 
-Pass captured text from the application. The Linux `stat` parser expects a single-token command name. A zero numeric field can indicate missing data. macOS parsing is tested using fixture text.
+Pass captured text from the application. From the current source, Linux `stat` accepts names containing whitespace, colons and parentheses, with bounded decimal counters. A zero numeric field can indicate missing data. macOS parsing is tested using fixture text.
 
 See the [consumer example](README.md#install-and-example).
 

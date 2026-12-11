@@ -1,0 +1,53 @@
+"""Verify real kernel records and synthetic integer and delimiter boundaries."""
+
+import fs
+import sys
+from process import ProcessSnapshot, parse_macos_ps, parse_meminfo, parse_proc_stat, parse_proc_status, parse_tasklist_csv
+
+
+def check_live(path: str) -> None:
+    count: int = 0
+    rows: list[str] = fs.read_text(path + "/reference.txt").replace("\r\n", "\n").split("\n")
+    for row in rows:
+        if row != "":
+            parts: list[str] = row.split("|")
+            prefix: str = path + "/" + parts[0]
+            captured: ProcessSnapshot = parse_proc_stat(fs.read_text(prefix + ".stat"))
+            expected_name: str = fs.read_text(prefix + ".name")
+            expected_pid: int = int(parts[1])
+            expected_ticks: int = int(parts[2])
+            if captured.process_name != expected_name or captured.pid != expected_pid or captured.cpu_ticks != expected_ticks:
+                print("mismatch", parts[0], captured.process_name, captured.pid, captured.cpu_ticks)
+                assert False
+            count += 1
+    assert count == 5
+    print("PASS 5 captured Linux stat records with whitespace, punctuation and UTF-8 names")
+
+
+def check_limits() -> None:
+    base: str = "1234 (a b(:)) S 1 2 3 4 5 6 7 8 9 10 "
+    maximum: ProcessSnapshot = parse_proc_stat(base + "9223372036854775807 0")
+    assert maximum.pid == 1234 and maximum.process_name == "a b(:)"
+    assert maximum.cpu_ticks == 9223372036854775807
+    assert parse_proc_stat(base + "9223372036854775807 1").cpu_ticks == 0
+    assert parse_proc_stat(base + "9223372036854775808 1").cpu_ticks == 0
+    assert parse_proc_stat(base + "1 -1").cpu_ticks == 0
+    assert parse_proc_stat(base + "1 invalid").cpu_ticks == 0
+    assert parse_proc_stat("1234 (cut S 1 2 3").pid == 0
+    assert parse_proc_stat("1234 (short) S 1 2 3").pid == 0
+    assert parse_proc_stat("1234 (name)S 1 2 3 4 5 6 7 8 9 10 11 12").pid == 0
+    assert parse_proc_stat("oops" + base).pid == 0
+    assert parse_proc_stat(base + "12\t13").cpu_ticks == 25
+    status: ProcessSnapshot = parse_proc_status("Pid:\t1234\nVmRSS:\t2048\tkB\nVmSize:\t9223372036854775808\n")
+    assert status.pid == 1234 and status.rss_bytes == 2097152 and status.virtual_bytes == 0
+    size: ProcessSnapshot = parse_meminfo("MemTotal:\t9007199254740992\tkB\nMemAvailable:\t2\tkB\n")
+    assert size.total_bytes == 0 and size.available_bytes == 2048
+    windows: ProcessSnapshot = parse_tasklist_csv('"worker.exe","4","Console","1","9007199254740992 K"')
+    macos: ProcessSnapshot = parse_macos_ps("4 9007199254740992 worker")
+    assert windows.pid == 4 and windows.rss_bytes == 0
+    assert macos.pid == 4 and macos.rss_bytes == 0
+    print("PASS stat framing, tabs and range checks for CPU and memory fields")
+
+
+check_live(sys.argv[len(sys.argv) - 1])
+check_limits()

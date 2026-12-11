@@ -6,6 +6,9 @@ missing fields remain explicit instead of being guessed.
 """
 
 
+_I64_MAX: int = 9223372036854775807
+
+
 class ProcessSnapshot:
     """Parsed process and host counters; zero means the field was unavailable."""
 
@@ -29,17 +32,21 @@ class ProcessSnapshot:
         self.process_name = ""
 
 
-def _decimal(text: str) -> int:
-    """Parse a non-negative decimal value, returning zero on malformed input."""
+def _u63(text: str) -> int:
+    """Return a nonnegative decimal integer or -1 on syntax or range errors."""
     value: int = 0
     if text == "":
-        return 0
+        return -1
     for char in text:
         digit: int = ord(char) - 48
-        if digit < 0 or digit > 9 or value > 922337203685477580:
-            return 0
+        if digit < 0 or digit > 9 or value > (_I64_MAX - digit) // 10:
+            return -1
         value = value * 10 + digit
     return value
+
+
+def _decimal(text: str) -> int:
+    return max(0, _u63(text))
 
 
 def _bytes_value(text: str, unit: str) -> int:
@@ -52,7 +59,11 @@ def _bytes_value(text: str, unit: str) -> int:
         multiplier = 1024 * 1024
     elif unit == "GB" or unit == "GiB":
         multiplier = 1024 * 1024 * 1024
-    if value == 0 or value > 9223372036854775807 // multiplier:
+    return _scale_bytes(value, multiplier)
+
+
+def _scale_bytes(value: int, multiplier: int) -> int:
+    if value > _I64_MAX // multiplier:
         return 0
     return value * multiplier
 
@@ -62,7 +73,11 @@ def _field(line: str) -> list[str]:
     colon: int = line.find(":")
     if colon >= 0:
         line = line[colon + 1:].strip()
-    raw: list[str] = line.split(" ")
+    return _tokens(line)
+
+
+def _tokens(text: str) -> list[str]:
+    raw: list[str] = text.replace("\t", " ").split(" ")
     result: list[str] = []
     for token in raw:
         if token != "":
@@ -94,13 +109,30 @@ def parse_proc_status(source: str) -> ProcessSnapshot:
 
 
 def parse_proc_stat(source: str) -> ProcessSnapshot:
-    """Parse the numeric CPU counters from Linux ``/proc/self/stat`` text."""
+    """Read the PID, command name and combined user and system CPU ticks.
+
+    The Linux comm field is enclosed in parentheses and may itself contain
+    whitespace or parentheses. Incomplete records leave fields empty or zero.
+    """
     result: ProcessSnapshot = ProcessSnapshot()
-    fields: list[str] = _field(source)
-    if len(fields) >= 16:
-        result.pid = _decimal(fields[0])
-        user_ticks: int = _decimal(fields[13])
-        system_ticks: int = _decimal(fields[14])
+    open_at: int = source.find("(")
+    if open_at < 1 or source[open_at - 1] not in " \t":
+        return result
+    close_at: int = len(source) - 1
+    while close_at > open_at and source[close_at] != ")":
+        close_at -= 1
+    if close_at <= open_at or close_at + 1 == len(source) or source[close_at + 1] not in " \t":
+        return result
+    pid: int = _u63(source[:open_at].strip())
+    tail: list[str] = _tokens(source[close_at + 1:].strip())
+    if pid < 1 or len(tail) < 13 or len(tail[0]) != 1:
+        return result
+    result.pid = pid
+    result.process_name = source[open_at + 1:close_at]
+    # After comm, index zero is state (field 3), not the PID.
+    user_ticks: int = _u63(tail[11])
+    system_ticks: int = _u63(tail[12])
+    if user_ticks >= 0 and system_ticks >= 0 and user_ticks <= _I64_MAX - system_ticks:
         result.cpu_ticks = user_ticks + system_ticks
     return result
 
@@ -206,18 +238,8 @@ def parse_tasklist_csv(source: str, wanted_name: str = "") -> ProcessSnapshot:
             continue
         result.pid = pid
         result.process_name = fields[0]
-        result.rss_bytes = _memory_kb(fields[4]) * 1024
+        result.rss_bytes = _scale_bytes(_memory_kb(fields[4]), 1024)
         return result
-    return result
-
-
-def _space_parts(line: str) -> list[str]:
-    """Split a bounded whitespace-separated process line."""
-    raw: list[str] = line.split(" ")
-    result: list[str] = []
-    for token in raw:
-        if token != "":
-            result.append(token)
     return result
 
 
@@ -226,7 +248,7 @@ def parse_macos_ps(source: str, wanted_name: str = "") -> ProcessSnapshot:
     result: ProcessSnapshot = ProcessSnapshot()
     lines: list[str] = source.split("\n")
     for raw in lines:
-        parts: list[str] = _space_parts(raw.strip())
+        parts: list[str] = _tokens(raw.strip())
         if len(parts) < 3:
             continue
         pid: int = _decimal(parts[0])
@@ -238,6 +260,6 @@ def parse_macos_ps(source: str, wanted_name: str = "") -> ProcessSnapshot:
             continue
         result.pid = pid
         result.process_name = name
-        result.rss_bytes = rss_kb * 1024
+        result.rss_bytes = _scale_bytes(rss_kb, 1024)
         return result
     return result
