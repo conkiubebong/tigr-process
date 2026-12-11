@@ -1,0 +1,682 @@
+# proc_windows.tg - start a program on Windows and collect what it prints.
+#
+# The adapter for proc_command.tg's sans-IO core. Windows x64, native builds
+# only (`daomai build`): it calls kernel32 through the FFI.
+#
+#   from proc_command import ProcCommand, ProcResult
+#   from proc_windows import proc_run
+#   r = proc_run(ProcCommand("git").arg("--version").timeout(5000))
+#   if r.success(): print(r.out_text())
+#
+# What it does (the design follows Rust std::process and Go os/exec):
+#   * no shell: the program is found like Go's LookPath does (PATH, PATHEXT, a
+#     hit only in the current directory is refused unless `allow_dot`) and
+#     started with CreateProcessW; a .bat / .cmd goes through cmd.exe with the
+#     argument rules of Rust's fix for CVE-2024-24576;
+#   * the command line is built by proc_make_command_line and checked to give
+#     the child exactly the arguments passed in;
+#   * the environment is the caller's, changed by env_set / env_remove /
+#     env_clear, handed over as a sorted block (the caller's own environment
+#     is never touched);
+#   * standard output and error come through pipes that are drained while the
+#     child runs, with a bound (`max_output`) so a chatty child cannot use up
+#     memory or block; standard input is a null device or the given bytes (a
+#     temporary file, so a large input cannot block either);
+#   * a timeout ends the child, and with `kill_tree` its children too (a job
+#     object); a normal exit never kills anything, so a daemon the program
+#     starts (adb's server) keeps running.
+#
+# The program is single-threaded: proc_run blocks until the child ends or its
+# timeout passes, polling its pipes every few milliseconds. For several
+# children at once use proc_spawn and call pump() on each in turn.
+
+import mem
+import time
+from proc_command import ProcCommand, ProcResult, ProcBuffer, ProcLook, ProcBat, LOOK_OK, LOOK_DOT, LOOK_NOT_FOUND, LOOK_INVALID, ProcLookPlan, proc_look_plan_windows, proc_look_resolve, proc_make_command_line, proc_make_bat_command_line, proc_is_batch, proc_env_merge, proc_env_split, proc_env_key_order, proc_has_nul, proc_utf8_bytes, proc_clean_path, proc_is_abs
+
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(h: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CreateFileW(name: list[u16], access: u32, share: u32, sec: int, disp: u32, flags: u32, templ: int) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CreateProcessW(application: list[u16], command: list[u16], process_attrs: int, thread_attrs: int, inherit_handles: i32, flags: u32, environment: int, directory: int, startup: list[int], info: list[int]) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def WaitForSingleObject(handle: int, timeout: u32) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetExitCodeProcess(handle: int, code: list[u32]) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def TerminateProcess(handle: int, code: u32) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def ReadFile(file: int, buffer: list[u8], count: u32, read_count: list[u32], overlapped: int) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def WriteFile(h: int, buf: list[u8], n: u32, written: list[u32], ov: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def DeleteFileW(path: list[u16]) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetFileAttributesW(name: list[u16]) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetLastError() -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetFullPathNameW(name: list[u16], size: u32, buf: list[u16], file_part: int) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetTempPathW(size: u32, buf: list[u16]) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcessId() -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetEnvironmentVariableW(name: list[u16], buf: list[u16], size: u32) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetEnvironmentStringsW() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def FreeEnvironmentStringsW(block: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetSystemDirectoryW(buf: list[u16], size: u32) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CreatePipe(read_handle: list[int], write_handle: list[int], attrs: int, size: u32) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def SetHandleInformation(h: int, mask: u32, flags: u32) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def PeekNamedPipe(h: int, buf: int, size: u32, bytes_read: int, bytes_avail: int, bytes_left: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CreateJobObjectW(attrs: int, name: int) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def AssignProcessToJobObject(job: int, process: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def TerminateJobObject(job: int, code: u32) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def ResumeThread(thread: int) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def FormatMessageW(flags: u32, source: int, message: u32, language: u32, buffer: int, size: u32, args: int) -> u32:
+    pass
+
+
+PROC_WAIT_TIMEOUT: int = 258
+PROC_INVALID_HANDLE: int = -1
+PROC_CREATE_SUSPENDED: int = 4
+PROC_CREATE_UNICODE_ENVIRONMENT: int = 1024
+PROC_CREATE_NO_WINDOW: int = 134217728
+PROC_STILL_ACTIVE: int = 259
+
+
+# ------------------------------------------------------------------- helpers
+
+def proc_os_error_text(code: int) -> str:
+    """"<system message> (os error N)", the message in English; just
+    "os error N" when the system has no text for it (Rust's io::Error)."""
+    buf: int = mem.alloc(8192)
+    n: int = int(FormatMessageW(u32(4608), 0, u32(code), u32(1033), buf, u32(4096), 0))
+    text: str = ""
+    if n > 0:
+        units: list[u16] = []
+        units.resize(n)
+        for i in range(n):
+            units[i] = u16(mem.read_u16(buf + i * 2))
+        text = units.decode_utf16(n)
+        while text.endswith("\r") or text.endswith("\n") or text.endswith(" "):
+            text = text[:len(text) - 1]
+    mem.free(buf)
+    if text == "":
+        return "os error " + str(code)
+    return text + " (os error " + str(code) + ")"
+
+
+def proc_getenv(name: str) -> str:
+    """The caller's environment variable, "" when unset."""
+    wide: list[u16] = name.encode_utf16z()
+    buf: list[u16] = []
+    buf.resize(32768)
+    n: int = int(GetEnvironmentVariableW(wide, buf, u32(32768)))
+    if n <= 0 or n >= 32768:
+        return ""
+    return buf.decode_utf16(n)
+
+
+def proc_env_is_set(name: str) -> bool:
+    wide: list[u16] = name.encode_utf16z()
+    buf: list[u16] = []
+    buf.resize(4)
+    n: int = int(GetEnvironmentVariableW(wide, buf, u32(4)))
+    if n > 0:
+        return True
+    return int(GetLastError()) != 203
+
+
+def proc_parent_env() -> list[str]:
+    """The caller's environment as "NAME=value" entries, in the system's order."""
+    out: list[str] = []
+    block: int = GetEnvironmentStringsW()
+    if block == 0:
+        return out
+    p: int = block
+    while True:
+        first: int = mem.read_u16(p)
+        if first == 0:
+            break
+        units: list[u16] = []
+        n: int = 0
+        while mem.read_u16(p + n * 2) != 0:
+            n += 1
+        units.resize(n)
+        for i in range(n):
+            units[i] = u16(mem.read_u16(p + i * 2))
+        out.append(units.decode_utf16(n))
+        p += (n + 1) * 2
+    FreeEnvironmentStringsW(block)
+    return out
+
+
+def proc_full_path(path: str) -> str:
+    wide: list[u16] = path.encode_utf16z()
+    buf: list[u16] = []
+    buf.resize(32768)
+    n: int = int(GetFullPathNameW(wide, u32(32768), buf, 0))
+    if n <= 0 or n >= 32768:
+        return path
+    return buf.decode_utf16(n)
+
+
+def proc_is_file(path: str) -> bool:
+    """A file (not a directory) exists at `path`; links are not followed."""
+    wide: list[u16] = path.encode_utf16z()
+    a: int = int(GetFileAttributesW(wide))
+    if a == 4294967295:
+        return False
+    return (a & 16) == 0
+
+def proc_temp_dir() -> str:
+    buf: list[u16] = []
+    buf.resize(1024)
+    n: int = int(GetTempPathW(u32(1024), buf))
+    if n <= 0 or n >= 1024:
+        return "."
+    t: str = buf.decode_utf16(n)
+    while len(t) > 3 and (t.endswith("\\") or t.endswith("/")):
+        t = t[:len(t) - 1]
+    return t
+
+
+def proc_system_dir() -> str:
+    buf: list[u16] = []
+    buf.resize(1024)
+    n: int = int(GetSystemDirectoryW(buf, u32(1024)))
+    if n <= 0 or n >= 1024:
+        return "C:\\Windows\\System32"
+    return buf.decode_utf16(n)
+
+
+def proc_find_program(program: str, path_value: str, allow_dot: bool) -> ProcLook:
+    """Where `program` is, by Go's LookPath rules (see proc_look_resolve):
+    PATH with PATHEXT, the current directory first. A hit relative to the
+    current directory is LOOK_DOT unless `allow_dot`, which makes it LOOK_OK."""
+    dot_ok: bool = not proc_env_is_set("NoDefaultCurrentDirectoryInExePath")
+    plan: ProcLookPlan = proc_look_plan_windows(program, path_value, proc_getenv("PATHEXT"), dot_ok)
+    full: list[str] = []
+    for c in plan.cand:
+        if proc_is_file(c):
+            full.append(proc_full_path(c))
+        else:
+            full.append("")
+    r: ProcLook = proc_look_resolve(plan, full)
+    if r.status == LOOK_DOT and allow_dot:
+        r.status = LOOK_OK
+        r.error = ""
+    return r
+
+# --------------------------------------------------------------------- spawn
+
+class ProcChild:
+    """A running child. Call pump() until it returns False, then result().
+
+    pump(wait_ms) drains the pipes, waits up to `wait_ms` for the child to
+    end and applies the timeout; it returns True while the child still runs."""
+
+    result_value: ProcResult
+    process: int
+    thread: int
+    job: int
+    out_read: int
+    err_read: int
+    out_buf: ProcBuffer
+    err_buf: ProcBuffer
+    merge: bool
+    start_ms: int
+    deadline_ms: int
+    has_deadline: bool
+    kill_tree: bool
+    running: bool
+    stdin_path: str
+    scratch: int
+    chunk: list[u8]
+    got: list[u32]
+
+    def __init__(self) -> None:
+        self.result_value = ProcResult()
+        self.process = 0
+        self.thread = 0
+        self.job = 0
+        self.out_read = 0
+        self.err_read = 0
+        self.out_buf = ProcBuffer(0)
+        self.err_buf = ProcBuffer(0)
+        self.merge = False
+        self.start_ms = 0
+        self.deadline_ms = 0
+        self.has_deadline = False
+        self.kill_tree = True
+        self.running = False
+        self.stdin_path = ""
+        self.scratch = 0
+        self.chunk = []
+        self.got = [u32(0)]
+
+    def _drain_one(self, h: int, into: ProcBuffer) -> int:
+        """Read what is waiting in one pipe; the byte count (0 = nothing)."""
+        if h == 0:
+            return 0
+        mem.write_u32(self.scratch, 0)
+        if PeekNamedPipe(h, 0, u32(0), 0, self.scratch, 0) == i32(0):
+            return 0
+        avail: int = mem.read_u32(self.scratch)
+        if avail <= 0:
+            return 0
+        want: int = avail
+        if want > 65536:
+            want = 65536
+        if ReadFile(h, self.chunk, u32(want), self.got, 0) == u32(0):
+            return 0
+        n: int = int(self.got[0])
+        if n > 0:
+            into.add(self.chunk, n)
+        return n
+
+    def drain(self) -> int:
+        """Move waiting output into the buffers; the number of bytes moved."""
+        total: int = 0
+        while True:
+            a: int = self._drain_one(self.out_read, self.out_buf)
+            b: int = 0
+            if self.err_read != 0:
+                b = self._drain_one(self.err_read, self.err_buf)
+            total += a + b
+            if a + b == 0:
+                break
+        return total
+
+    def kill(self) -> None:
+        """End the child (and, with kill_tree, its children)."""
+        if not self.running:
+            return
+        if self.job != 0:
+            TerminateJobObject(self.job, u32(1))
+        TerminateProcess(self.process, u32(1))
+
+    def pump(self, wait_ms: int) -> bool:
+        if not self.running:
+            return False
+        moved: int = self.drain()
+        slice_ms: int = wait_ms
+        if moved > 0:
+            slice_ms = 0
+        status: int = int(WaitForSingleObject(self.process, u32(slice_ms)))
+        if status != PROC_WAIT_TIMEOUT:
+            self._finish(False)
+            return False
+        if self.has_deadline and _now_ms() >= self.deadline_ms:
+            self.kill()
+            WaitForSingleObject(self.process, u32(5000))
+            self._finish(True)
+            return False
+        return True
+
+    def _finish(self, timed_out: bool) -> None:
+        self.drain()
+        code: list[u32] = [u32(0)]
+        r: ProcResult = self.result_value
+        if GetExitCodeProcess(self.process, code) != i32(0):
+            r.code = int(code[0])
+        r.timed_out = timed_out
+        r.elapsed_ms = _now_ms() - self.start_ms
+        r.stdout = self.out_buf.data
+        r.stdout_truncated = self.out_buf.truncated()
+        r.stderr = self.err_buf.data
+        r.stderr_truncated = self.err_buf.truncated()
+        self.running = False
+        self._close()
+
+    def _close(self) -> None:
+        if self.out_read != 0:
+            CloseHandle(self.out_read)
+            self.out_read = 0
+        if self.err_read != 0:
+            CloseHandle(self.err_read)
+            self.err_read = 0
+        if self.thread != 0:
+            CloseHandle(self.thread)
+            self.thread = 0
+        if self.process != 0:
+            CloseHandle(self.process)
+            self.process = 0
+        if self.job != 0:
+            CloseHandle(self.job)
+            self.job = 0
+        if self.stdin_path != "":
+            DeleteFileW(self.stdin_path.encode_utf16z())
+            self.stdin_path = ""
+        if self.scratch != 0:
+            mem.free(self.scratch)
+            self.scratch = 0
+
+    def result(self) -> ProcResult:
+        """The outcome. While the child still runs it is the partial state."""
+        return self.result_value
+
+    def wait(self) -> ProcResult:
+        """Block until the child ends (or its timeout kills it)."""
+        while self.pump(5):
+            pass
+        return self.result_value
+
+
+def _now_ms() -> int:
+    return int(time.monotonic() * 1000.0)
+
+
+_proc_serial: list[int] = [0]
+
+
+def _fail(msg: str) -> ProcChild:
+    c: ProcChild = ProcChild()
+    c.result_value.error = msg
+    return c
+
+
+def _open_inheritable_file(path: str, access: int, disp: int) -> int:
+    wide: list[u16] = path.encode_utf16z()
+    sa: int = mem.alloc(24)
+    mem.write_u32(sa, 24)
+    mem.write_u32(sa + 16, 1)
+    h: int = CreateFileW(wide, u32(access), u32(7), sa, u32(disp), u32(128), 0)
+    mem.free(sa)
+    return h
+
+
+def _write_all(h: int, data: list[int]) -> bool:
+    chunk: list[u8] = bytearray(65536)
+    written: list[u32] = [u32(0)]
+    pos: int = 0
+    n: int = len(data)
+    while pos < n:
+        take: int = n - pos
+        if take > 65536:
+            take = 65536
+        for i in range(take):
+            chunk[i] = u8(data[pos + i])
+        if WriteFile(h, chunk, u32(take), written, 0) == i32(0) or int(written[0]) != take:
+            return False
+        pos += take
+    return True
+
+
+def _make_pipe(sa: int) -> list[int]:
+    """[read, write] of a new pipe; the read end is not inherited. [] on failure."""
+    r: list[int] = [0]
+    w: list[int] = [0]
+    if CreatePipe(r, w, sa, u32(65536)) == i32(0):
+        return []
+    SetHandleInformation(r[0], u32(1), u32(0))
+    return [r[0], w[0]]
+
+
+def _env_block(entries: list[str]) -> int:
+    """A UTF-16 environment block in memory from mem.alloc: NAME=value NUL ... NUL NUL."""
+    total: int = 2
+    encoded: list[list[u16]] = []
+    for e in entries:
+        z: list[u16] = e.encode_utf16z()
+        encoded.append(z)
+        total += len(z)
+    block: int = mem.alloc(total * 2 + 4)
+    p: int = block
+    for z2 in encoded:
+        for i in range(len(z2)):
+            mem.write_u16(p + i * 2, int(z2[i]))
+        p += len(z2) * 2
+    mem.write_u16(p, 0)
+    return block
+
+
+def proc_spawn(cmd: ProcCommand) -> ProcChild:
+    """Start the program. The returned child has `result().started` False
+    and an `error` when it could not be started."""
+    # 1. find the program
+    parent: list[str] = proc_parent_env()
+    env_changed: bool = len(cmd.env_kind) > 0
+    merged: list[str] = parent
+    if env_changed:
+        merged = proc_env_merge(parent, cmd)
+    path_value: str = proc_getenv("PATH")
+    if env_changed:
+        for e in merged:
+            kv: list[str] = proc_env_split(e)
+            if len(kv) == 2 and proc_env_key_order(kv[0], "PATH") == 0:
+                path_value = kv[1]
+    if cmd.program == "" or proc_has_nul(cmd.program):
+        return _fail("program path has no file name")
+    for a in cmd.args:
+        if proc_has_nul(a):
+            return _fail("nul byte found in provided data")
+    look: ProcLook = proc_find_program(cmd.program, path_value, False)
+    if look.status != LOOK_OK:
+        if look.status == LOOK_DOT:
+            return _fail(look.error)
+        return _fail("program not found")
+    program: str = proc_full_path(look.path)
+    # 2. the command line
+    application: str = program
+    line: str = ""
+    if proc_is_batch(program):
+        bat: ProcBat = proc_make_bat_command_line(program, cmd.args, cmd.force_quotes)
+        if not bat.ok:
+            return _fail(bat.error)
+        application = proc_system_dir() + "\\cmd.exe"
+        line = bat.line
+    else:
+        line = proc_make_command_line(cmd.program, cmd.args, cmd.force_quotes)
+    if len(line) > 32766:
+        return _fail("The filename or extension is too long. (os error 206)")
+    child: ProcChild = ProcChild()
+    child.merge = cmd.merge_stderr
+    child.kill_tree = cmd.kill_tree
+    child.out_buf = ProcBuffer(cmd.max_output)
+    child.err_buf = ProcBuffer(cmd.max_output)
+    child.scratch = mem.alloc(16)
+    child.chunk = bytearray(65536)
+    # 3. handles for the child's standard streams
+    sa: int = mem.alloc(24)
+    mem.write_u32(sa, 24)
+    mem.write_u32(sa + 16, 1)
+    to_close: list[int] = []
+    h_in: int = 0
+    if cmd.has_stdin and len(cmd.stdin) > 0:
+        _proc_serial[0] += 1
+        tmp: str = proc_temp_dir() + "\\proc-in-" + str(int(GetCurrentProcessId())) + "-" + str(_proc_serial[0]) + ".tmp"
+        hw: int = _open_inheritable_file(tmp, 1073741824, 2)
+        if hw == PROC_INVALID_HANDLE:
+            mem.free(sa)
+            child._close()
+            return _fail("cannot create the input file")
+        ok_in: bool = _write_all(hw, cmd.stdin)
+        CloseHandle(hw)
+        if not ok_in:
+            DeleteFileW(tmp.encode_utf16z())
+            mem.free(sa)
+            child._close()
+            return _fail("cannot write the input file")
+        child.stdin_path = tmp
+        h_in = _open_inheritable_file(tmp, 2147483648, 3)
+    else:
+        h_in = _open_inheritable_file("NUL", 2147483648, 3)
+    if h_in == PROC_INVALID_HANDLE:
+        mem.free(sa)
+        child._close()
+        return _fail("cannot open the null device")
+    to_close.append(h_in)
+    po: list[int] = _make_pipe(sa)
+    if len(po) == 0:
+        mem.free(sa)
+        for h0 in to_close:
+            CloseHandle(h0)
+        child._close()
+        return _fail("cannot create a pipe")
+    child.out_read = po[0]
+    to_close.append(po[1])
+    h_out: int = po[1]
+    h_err: int = po[1]
+    if not cmd.merge_stderr:
+        pe: list[int] = _make_pipe(sa)
+        if len(pe) == 0:
+            mem.free(sa)
+            for h1 in to_close:
+                CloseHandle(h1)
+            child._close()
+            return _fail("cannot create a pipe")
+        child.err_read = pe[0]
+        to_close.append(pe[1])
+        h_err = pe[1]
+    mem.free(sa)
+    # 4. environment, directory
+    env_ptr: int = 0
+    if env_changed:
+        env_ptr = _env_block(merged)
+    dir_ptr: int = 0
+    if cmd.cwd != "":
+        dz: list[u16] = cmd.cwd.encode_utf16z()
+        dir_ptr = mem.alloc(len(dz) * 2)
+        for i in range(len(dz)):
+            mem.write_u16(dir_ptr + i * 2, int(dz[i]))
+    # 5. create (suspended, so it can be put in its job first)
+    startup: list[int] = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    startup[7] = 256 << 32
+    startup[10] = h_in
+    startup[11] = h_out
+    startup[12] = h_err
+    info: list[int] = [0, 0, 0]
+    flags: int = PROC_CREATE_UNICODE_ENVIRONMENT | PROC_CREATE_SUSPENDED
+    if not cmd.show_window:
+        flags = flags | PROC_CREATE_NO_WINDOW
+    app_wide: list[u16] = application.encode_utf16z()
+    line_wide: list[u16] = line.encode_utf16z()
+    created: bool = CreateProcessW(app_wide, line_wide, 0, 0, i32(1), u32(flags), env_ptr, dir_ptr, startup, info) != i32(0)
+    err_code: int = 0
+    if not created:
+        err_code = int(GetLastError())
+    for h2 in to_close:
+        CloseHandle(h2)
+    if env_ptr != 0:
+        mem.free(env_ptr)
+    if dir_ptr != 0:
+        mem.free(dir_ptr)
+    if not created:
+        child._close()
+        r0: ProcChild = _fail(proc_os_error_text(err_code))
+        return r0
+    child.process = info[0]
+    child.thread = info[1]
+    if cmd.kill_tree:
+        job: int = CreateJobObjectW(0, 0)
+        if job != 0:
+            if AssignProcessToJobObject(job, child.process) != i32(0):
+                child.job = job
+            else:
+                CloseHandle(job)
+    ResumeThread(child.thread)
+    child.start_ms = _now_ms()
+    if cmd.timeout_ms >= 0:
+        child.has_deadline = True
+        child.deadline_ms = child.start_ms + cmd.timeout_ms
+    child.result_value.started = True
+    child.running = True
+    return child
+
+
+def proc_run(cmd: ProcCommand) -> ProcResult:
+    """Run to the end: start, collect the output, wait, apply the timeout."""
+    child: ProcChild = proc_spawn(cmd)
+    if not child.running:
+        return child.result_value
+    return child.wait()

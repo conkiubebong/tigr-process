@@ -1,0 +1,36 @@
+# Prints "name: passed=N failed=M" and fails the process when M is not 0.
+class T:
+    name: str
+    passed: int
+    failed: int
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, check: str, cond: bool) -> None:
+        if cond:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + check)
+
+    def eq_str(self, check: str, got: str, want: str) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + check + ": got [" + got + "] want [" + want + "]")
+
+    def eq_int(self, check: str, got: int, want: int) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + check + ": got " + str(got) + " want " + str(want))
+
+    def finish(self) -> None:
+        print(self.name + ": passed=" + str(self.passed) + " failed=" + str(self.failed))
+        if self.failed != 0:
+            raise RuntimeError(self.name + " failed")

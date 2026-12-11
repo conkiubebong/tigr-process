@@ -1,0 +1,971 @@
+# proc_command.tg - the sans-IO half of process spawning.
+#
+# Everything here is data in, data out: building a command, quoting its
+# arguments, merging its environment, finding the program on PATH, bounding
+# its captured output. No operating-system call is made, so the same code
+# runs on Windows, Linux and under any test. The Windows adapter that
+# actually starts the process is proc_windows.tg.
+#
+# Origin: behaviour ported from
+#   * Rust std::process (library/std/src/sys/process/windows.rs and
+#     sys/args/windows.rs): command-line quoting (`append_arg`,
+#     `make_command_line`), batch-file quoting (`make_bat_command_line`,
+#     the BatBadBut fix), the sorted environment block (`make_envp`);
+#   * Go os/exec and syscall (BSD-3-Clause): `LookPath` with PATHEXT and the
+#     "relative to the current directory" refusal (`ErrDot`), `EscapeArg`,
+#     `filepath.Clean`, `SplitList`, environment de-duplication;
+#   * the `which` and `wait-timeout` crates for the lookup and wait
+#     semantics (their ideas; no code is copied).
+# See LICENSE-UPSTREAM and the README ("Origin").
+
+# ------------------------------------------------------------------ command
+
+class ProcCommand:
+    """What to run. Build it, then give it to proc_run (proc_windows.tg).
+
+    program      name or path; looked up like the OS shell would (PATH, PATHEXT)
+    args         the arguments, without the program name
+    cwd          working directory; "" keeps the caller's
+    stdin        bytes written to the child's standard input; none means the
+                 child reads end-of-file at once (a null device, as Go does)
+    max_output   most bytes kept per stream; more is read and thrown away so
+                 the child never blocks on a full pipe, and `truncated` is set
+    timeout_ms   kill the child after this long; negative = wait for ever
+    kill_tree    a kill (timeout or proc_kill) also ends the child's own children
+    force_quotes quote every argument (Rust's force_quotes)
+    merge_stderr deliver the child's error output in `stdout`, interleaved
+    show_window  allow a console window to appear (default hidden)
+
+    The environment starts as the caller's. env_set, env_remove and
+    env_clear are applied in the order they were called."""
+
+    program: str
+    args: list[str]
+    cwd: str
+    has_stdin: bool
+    stdin: list[int]
+    max_output: int
+    timeout_ms: int
+    kill_tree: bool
+    force_quotes: bool
+    merge_stderr: bool
+    show_window: bool
+    env_kind: list[int]
+    env_name: list[str]
+    env_value: list[str]
+
+    def __init__(self, program: str) -> None:
+        self.program = program
+        self.args = []
+        self.cwd = ""
+        self.has_stdin = False
+        self.stdin = []
+        self.max_output = 1048576
+        self.timeout_ms = -1
+        self.kill_tree = True
+        self.force_quotes = False
+        self.merge_stderr = False
+        self.show_window = False
+        self.env_kind = []
+        self.env_name = []
+        self.env_value = []
+
+    def arg(self, a: str) -> ProcCommand:
+        self.args.append(a)
+        return self
+
+    def add_args(self, more: list[str]) -> ProcCommand:
+        for a in more:
+            self.args.append(a)
+        return self
+
+    def env_set(self, name: str, value: str) -> ProcCommand:
+        self.env_kind.append(0)
+        self.env_name.append(name)
+        self.env_value.append(value)
+        return self
+
+    def env_remove(self, name: str) -> ProcCommand:
+        self.env_kind.append(1)
+        self.env_name.append(name)
+        self.env_value.append("")
+        return self
+
+    def env_clear(self) -> ProcCommand:
+        self.env_kind.append(2)
+        self.env_name.append("")
+        self.env_value.append("")
+        return self
+
+    def current_dir(self, d: str) -> ProcCommand:
+        self.cwd = d
+        return self
+
+    def input(self, data: list[int]) -> ProcCommand:
+        self.has_stdin = True
+        self.stdin = data
+        return self
+
+    def input_text(self, text: str) -> ProcCommand:
+        self.has_stdin = True
+        self.stdin = proc_utf8_bytes(text)
+        return self
+
+    def limit_output(self, n: int) -> ProcCommand:
+        self.max_output = n
+        return self
+
+    def timeout(self, ms: int) -> ProcCommand:
+        self.timeout_ms = ms
+        return self
+
+
+class ProcResult:
+    """How a run ended.
+
+    started     the program was created (False: `error` says why)
+    error       "" or a text such as "program not found" or an OS message
+    timed_out   it was killed because `timeout_ms` passed
+    code        the exit code (an unsigned 32-bit value as an int); -1 when it
+                did not run or the code is unknown
+    stdout / stderr   the captured bytes (at most max_output each)
+    stdout_truncated / stderr_truncated   more was written than was kept
+    elapsed_ms  wall-clock time from start to end"""
+
+    started: bool
+    error: str
+    timed_out: bool
+    code: int
+    stdout: list[int]
+    stderr: list[int]
+    stdout_truncated: bool
+    stderr_truncated: bool
+    elapsed_ms: int
+
+    def __init__(self) -> None:
+        self.started = False
+        self.error = ""
+        self.timed_out = False
+        self.code = -1
+        self.stdout = []
+        self.stderr = []
+        self.stdout_truncated = False
+        self.stderr_truncated = False
+        self.elapsed_ms = 0
+
+    def success(self) -> bool:
+        """Started, finished in time, exit code 0."""
+        return self.started and (not self.timed_out) and self.code == 0
+
+    def out_text(self) -> str:
+        return proc_utf8_text(self.stdout)
+
+    def err_text(self) -> str:
+        return proc_utf8_text(self.stderr)
+
+    def status_text(self) -> str:
+        """Rust's Display of an exit status: "exit code: 3", or "exit code:
+        0xc0000005" when the high bit is set."""
+        return proc_exit_text(self.code)
+
+
+def proc_exit_text(code: int) -> str:
+    if code < 0:
+        return "exit code: unknown"
+    if (code & 2147483648) != 0:
+        return "exit code: 0x" + proc_hex(code)
+    return "exit code: " + str(code)
+
+
+def proc_hex(v: int) -> str:
+    digits: str = "0123456789abcdef"
+    if v == 0:
+        return "0"
+    s: str = ""
+    x: int = v
+    while x > 0:
+        s = digits[x % 16] + s
+        x = x // 16
+    return s
+
+
+# ---------------------------------------------------------------- UTF-8 text
+
+def proc_utf8_bytes(s: str) -> list[int]:
+    z: list[u8] = s.encode_utf8z()
+    out: list[int] = []
+    for i in range(len(z) - 1):
+        out.append(int(z[i]))
+    return out
+
+
+def proc_utf8_text(b: list[int]) -> str:
+    """Bytes as text; each bad sequence becomes U+FFFD (String::from_utf8_lossy)."""
+    out: list[str] = []
+    n: int = len(b)
+    i: int = 0
+    while i < n:
+        c: int = b[i]
+        if c < 128:
+            out.append(chr(c))
+            i += 1
+            continue
+        need: int = 0
+        cp: int = 0
+        low: int = 128
+        high: int = 191
+        if c >= 194 and c <= 223:
+            need = 1
+            cp = c & 31
+        elif c >= 224 and c <= 239:
+            need = 2
+            cp = c & 15
+            if c == 224:
+                low = 160
+            if c == 237:
+                high = 159
+        elif c >= 240 and c <= 244:
+            need = 3
+            cp = c & 7
+            if c == 240:
+                low = 144
+            if c == 244:
+                high = 143
+        else:
+            out.append(chr(65533))
+            i += 1
+            continue
+        used: int = 1
+        ok: bool = True
+        while used <= need:
+            if i + used >= n:
+                ok = False
+                break
+            d: int = b[i + used]
+            lo: int = 128
+            hi: int = 191
+            if used == 1:
+                lo = low
+                hi = high
+            if d < lo or d > hi:
+                ok = False
+                break
+            cp = (cp << 6) | (d & 63)
+            used += 1
+        if ok:
+            out.append(chr(cp))
+            i += 1 + need
+        else:
+            out.append(chr(65533))
+            i += used
+    return "".join(out)
+
+
+# ------------------------------------------------------------ Windows quoting
+
+def proc_has_nul(s: str) -> bool:
+    for ch in s:
+        if ord(ch) == 0:
+            return True
+    return False
+
+
+def proc_quote_arg(arg: str, force_quotes: bool) -> str:
+    """One argument of a Windows command line, so that CommandLineToArgvW and
+    the C runtime give it back unchanged (Rust `append_arg`, Go `EscapeArg`).
+
+    Quoted when it is empty or has a space or tab (or when `force_quotes`);
+    a backslash is doubled only before a `"` (or before the closing quote);
+    every `"` gets a backslash."""
+    quote: bool = force_quotes or arg == "" or (" " in arg) or ("\t" in arg)
+    out: list[str] = []
+    if quote:
+        out.append("\"")
+    backslashes: int = 0
+    for ch in arg:
+        if ch == "\\":
+            backslashes += 1
+        else:
+            if ch == "\"":
+                for k in range(backslashes + 1):
+                    out.append("\\")
+            backslashes = 0
+        out.append(ch)
+    if quote:
+        for k in range(backslashes):
+            out.append("\\")
+        out.append("\"")
+    return "".join(out)
+
+
+def proc_make_command_line(program: str, args: list[str], force_quotes: bool) -> str:
+    """The text for CreateProcessW: the program name always in quotes (so the
+    child's own parser cannot be confused by a space in it), then each
+    argument quoted by proc_quote_arg (Rust `make_command_line`)."""
+    out: list[str] = ["\"", program, "\""]
+    for a in args:
+        out.append(" ")
+        out.append(proc_quote_arg(a, force_quotes))
+    return "".join(out)
+
+
+class ProcBat:
+    """Result of proc_make_bat_command_line: `ok` False means the script name
+    or an argument cannot be passed safely and `error` says why."""
+
+    ok: bool
+    line: str
+    error: str
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.line = ""
+        self.error = ""
+
+
+def proc_bat_arg(arg: str, quote_in: bool) -> str:
+    """One argument for a .bat / .cmd script run through cmd.exe: every ASCII
+    symbol not known to be safe forces quotes, `"` is doubled, and `%` and CR
+    are neutralised so cmd cannot expand `%VAR%` (Rust `append_bat_arg`)."""
+    quote: bool = quote_in
+    if arg == "" or arg.endswith("\\"):
+        quote = True
+    safe: str = "#$*+-./:?@\\_"
+    for ch in arg:
+        c: int = ord(ch)
+        is_alnum: bool = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+        if c < 128 and not (is_alnum or ch in safe):
+            quote = True
+        if c < 32 or (c >= 127 and c < 160):
+            quote = True
+    out: list[str] = []
+    if quote:
+        out.append("\"")
+    backslashes: int = 0
+    for ch in arg:
+        if ch == "\\":
+            backslashes += 1
+        else:
+            if ch == "\"":
+                for k in range(backslashes):
+                    out.append("\\")
+                out.append("\"")
+            elif ch == "%" or ord(ch) == 13:
+                out.append("%%cd:~,")
+            backslashes = 0
+        out.append(ch)
+    if quote:
+        for k in range(backslashes):
+            out.append("\\")
+        out.append("\"")
+    return "".join(out)
+
+
+def proc_make_bat_command_line(script: str, args: list[str], force_quotes: bool) -> ProcBat:
+    """`cmd.exe /e:ON /v:OFF /d /c ""script" args..."` for a batch file. A
+    script name with `"`, `^` or `%`, or ending in a backslash, and an argument with a
+    line break are refused (Rust `make_bat_command_line`)."""
+    r: ProcBat = ProcBat()
+    if ("\"" in script) or ("^" in script) or ("%" in script) or script.endswith("\\"):
+        r.error = "`Command` rejects batch scripts that contain contain `\"`, `^` or `%` or end with `\\`"
+        return r
+    out: list[str] = ["cmd.exe /e:ON /v:OFF /d /c \"\"", script, "\""]
+    for a in args:
+        out.append(" ")
+        if ("\r" in a) or ("\n" in a):
+            r.error = "batch file arguments are invalid"
+            return r
+        out.append(proc_bat_arg(a, force_quotes))
+    out.append("\"")
+    r.line = "".join(out)
+    r.ok = True
+    return r
+
+
+def proc_is_batch(path: str) -> bool:
+    """True for a program name ending in .bat or .cmd (any case)."""
+    p: str = path.lower()
+    return p.endswith(".bat") or p.endswith(".cmd")
+
+
+# ------------------------------------------------------------- environment
+
+def proc_units(s: str) -> list[int]:
+    """UTF-16 code units of a string (no terminator)."""
+    z: list[u16] = s.encode_utf16z()
+    out: list[int] = []
+    for i in range(len(z) - 1):
+        out.append(int(z[i]))
+    return out
+
+
+def proc_env_key_order(a: str, b: str) -> int:
+    """Windows' order of environment names: compare the upper-cased UTF-16
+    code units. -1, 0 or 1."""
+    ua: list[int] = proc_units(a.upper())
+    ub: list[int] = proc_units(b.upper())
+    n: int = len(ua)
+    if len(ub) < n:
+        n = len(ub)
+    for i in range(n):
+        if ua[i] < ub[i]:
+            return -1
+        if ua[i] > ub[i]:
+            return 1
+    if len(ua) < len(ub):
+        return -1
+    if len(ua) > len(ub):
+        return 1
+    return 0
+
+
+def proc_env_split(entry: str) -> list[str]:
+    """[name, value] of "NAME=value". A leading `=` belongs to the name
+    (Windows keeps entries such as `=C:=C:\\dir`). [] when there is no `=`
+    after at least one name character."""
+    start: int = 0
+    if entry.startswith("="):
+        start = 1
+    at: int = entry.find("=", start)
+    if at < 0:
+        return []
+    return [entry[:at], entry[at + 1:]]
+
+
+def proc_env_merge(base: list[str], cmd: ProcCommand) -> list[str]:
+    """The child's environment: the `base` entries ("NAME=value"; the
+    caller's own environment), changed by cmd's env_set / env_remove /
+    env_clear in order, names compared without regard to case, a later entry
+    replacing an earlier one with the same name, the result sorted by name as
+    CreateProcess requires (Rust `make_envp`, Go `createEnvBlock`)."""
+    names: list[str] = []
+    values: list[str] = []
+    for e in base:
+        kv: list[str] = proc_env_split(e)
+        if len(kv) == 2:
+            _env_put(names, values, kv[0], kv[1])
+    for i in range(len(cmd.env_kind)):
+        k: int = cmd.env_kind[i]
+        if k == 2:
+            names = []
+            values = []
+        elif k == 1:
+            _env_del(names, values, cmd.env_name[i])
+        else:
+            _env_put(names, values, cmd.env_name[i], cmd.env_value[i])
+    # insertion sort by Windows order
+    n: int = len(names)
+    a: int = 1
+    while a < n:
+        cn: str = names[a]
+        cv: str = values[a]
+        b: int = a - 1
+        while b >= 0 and proc_env_key_order(names[b], cn) > 0:
+            names[b + 1] = names[b]
+            values[b + 1] = values[b]
+            b -= 1
+        names[b + 1] = cn
+        values[b + 1] = cv
+        a += 1
+    out: list[str] = []
+    for j in range(n):
+        out.append(names[j] + "=" + values[j])
+    return out
+
+
+def _env_find(names: list[str], name: str) -> int:
+    for i in range(len(names)):
+        if proc_env_key_order(names[i], name) == 0:
+            return i
+    return -1
+
+
+def _env_put(names: list[str], values: list[str], name: str, value: str) -> None:
+    i: int = _env_find(names, name)
+    if i >= 0:
+        values[i] = value
+        return
+    names.append(name)
+    values.append(value)
+
+
+def _env_del(names: list[str], values: list[str], name: str) -> None:
+    i: int = _env_find(names, name)
+    if i >= 0:
+        names.pop(i)
+        values.pop(i)
+
+
+# ----------------------------------------------------------------- paths
+
+def proc_split_list(path_value: str, windows: bool) -> list[str]:
+    """filepath.SplitList: PATH split at `;` (Windows, where a quoted part
+    may contain `;` and the quotes are dropped) or `:` (other systems).
+    "" gives no entries."""
+    out: list[str] = []
+    if path_value == "":
+        return out
+    sep: str = ":"
+    if windows:
+        sep = ";"
+    start: int = 0
+    quote: bool = False
+    n: int = len(path_value)
+    for i in range(n):
+        c: str = path_value[i]
+        if windows and c == "\"":
+            quote = not quote
+        elif c == sep and not quote:
+            out.append(path_value[start:i])
+            start = i + 1
+    out.append(path_value[start:])
+    if windows:
+        for k in range(len(out)):
+            if "\"" in out[k]:
+                out[k] = out[k].replace("\"", "")
+    return out
+
+
+def proc_is_sep(c: str, windows: bool) -> bool:
+    if c == "/":
+        return True
+    return windows and c == "\\"
+
+
+def _prefix_fold(s: str, prefix: str) -> bool:
+    """pathHasPrefixFold: s starts with prefix ignoring case, any separator
+    matching any separator, and the next character of s (if any) is a separator."""
+    if len(s) < len(prefix):
+        return False
+    for i in range(len(prefix)):
+        if proc_is_sep(prefix[i], True):
+            if not proc_is_sep(s[i], True):
+                return False
+        elif prefix[i].upper() != s[i].upper():
+            return False
+    if len(s) > len(prefix) and not proc_is_sep(s[len(prefix)], True):
+        return False
+    return True
+
+
+def _unc_len(p: str, prefix_len: int) -> int:
+    count: int = 0
+    for i in range(prefix_len, len(p)):
+        if proc_is_sep(p[i], True):
+            count += 1
+            if count == 2:
+                return i
+    return len(p)
+
+
+def _valid_volume_len(p: str, n: int) -> int:
+    """n unless the volume part holds a `..` element, then 0."""
+    part: str = ""
+    head: str = p[:n]
+    for ch in head:
+        if proc_is_sep(ch, True):
+            if part == "..":
+                return 0
+            part = ""
+        else:
+            part += ch
+    if part == "..":
+        return 0
+    return n
+
+
+def _cut_sep(p: str) -> list[str]:
+    for i in range(len(p)):
+        if proc_is_sep(p[i], True):
+            return [p[:i], p[i + 1:], "1"]
+    return [p, "", "0"]
+
+
+def proc_volume_len(p: str, windows: bool) -> int:
+    """filepathlite volumeNameLen: the drive (`C:`), the UNC prefix
+    (`\\\\host\\share`) or the device prefix (`\\\\.\\`, `\\\\?\\`, `\\??\\` and
+    the name after it); 0 elsewhere."""
+    if not windows:
+        return 0
+    n: int = len(p)
+    if n >= 2 and p[1] == ":":
+        return 2
+    if n == 0 or not proc_is_sep(p[0], True):
+        return 0
+    if _prefix_fold(p, "\\\\.") or _prefix_fold(p, "\\\\?") or _prefix_fold(p, "\\??"):
+        if n == 3:
+            return 3
+        if n > 4 and _prefix_fold(p[4:], "UNC"):
+            return _valid_volume_len(p, _unc_len(p, 8))
+        if n < 4:
+            return _valid_volume_len(p, n)
+        cut: list[str] = _cut_sep(p[4:])
+        if cut[2] == "0":
+            return _valid_volume_len(p, n)
+        return _valid_volume_len(p, n - len(cut[1]) - 1)
+    if n >= 2 and proc_is_sep(p[1], True):
+        return _valid_volume_len(p, _unc_len(p, 2))
+    return 0
+
+
+def proc_clean_path(path: str, windows: bool) -> str:
+    """filepath.Clean: lexical shortest form (no `.` parts, `..` resolved
+    where it can be, one separator, no trailing separator; "." for empty).
+    On Windows the drive or UNC prefix is kept and `/` becomes a backslash."""
+    sep: str = "/"
+    if windows:
+        sep = "\\"
+    vol: int = proc_volume_len(path, windows)
+    rest: str = path[vol:]
+    if rest == "":
+        if vol > 1 and proc_is_sep(path[0], windows) and proc_is_sep(path[1], windows):
+            return path.replace("/", "\\")
+        return path + "."
+    rooted: bool = proc_is_sep(rest[0], windows)
+    parts: list[str] = []
+    cur: str = ""
+    for ch in rest:
+        if proc_is_sep(ch, windows):
+            _clean_part(parts, cur, rooted)
+            cur = ""
+        else:
+            cur += ch
+    _clean_part(parts, cur, rooted)
+    body: str = sep.join(parts)
+    if rooted:
+        body = sep + body
+    if body == "":
+        body = "."
+    prefix: str = path[:vol]
+    if windows:
+        prefix = prefix.replace("/", "\\")
+    out: str = prefix + body
+    if windows and vol == 0:
+        # a ':' in the first element must not turn a relative path into a drive path
+        first: str = out
+        for i in range(len(out)):
+            if proc_is_sep(out[i], True):
+                first = out[:i]
+                break
+        if ":" in first:
+            out = ".\\" + out
+    return out
+
+def _clean_part(parts: list[str], part: str, rooted: bool) -> None:
+    if part == "" or part == ".":
+        return
+    if part == "..":
+        if len(parts) > 0 and parts[len(parts) - 1] != "..":
+            parts.pop()
+            return
+        if rooted:
+            return
+        parts.append("..")
+        return
+    parts.append(part)
+
+
+def proc_join(dir: str, file: str, windows: bool) -> str:
+    """filepath.Join of two elements: skipped when empty, cleaned."""
+    sep: str = "/"
+    if windows:
+        sep = "\\"
+    if dir == "" and file == "":
+        return ""
+    if dir == "":
+        return proc_clean_path(file, windows)
+    if file == "":
+        return proc_clean_path(dir, windows)
+    return proc_clean_path(dir + sep + file, windows)
+
+
+def proc_is_abs(p: str, windows: bool) -> bool:
+    if not windows:
+        return p.startswith("/")
+    vol: int = proc_volume_len(p, True)
+    if vol == 0:
+        return False
+    rest: str = p[vol:]
+    return len(rest) > 0 and proc_is_sep(rest[0], True)
+
+
+def proc_ext(path: str, windows: bool) -> str:
+    """filepath.Ext: from the last `.` of the last element, "" if none."""
+    i: int = len(path) - 1
+    while i >= 0 and not proc_is_sep(path[i], windows):
+        if path[i] == ".":
+            return path[i:]
+        i -= 1
+    return ""
+
+
+def proc_base(path: str, windows: bool) -> str:
+    i: int = len(path) - 1
+    while i >= 0 and not proc_is_sep(path[i], windows):
+        i -= 1
+    return path[i + 1:]
+
+
+def proc_path_exts(pathext_value: str) -> list[str]:
+    """The extensions of PATHEXT, lower case, each starting with `.`; the
+    default `.com .exe .bat .cmd` when the value is empty."""
+    out: list[str] = []
+    if pathext_value == "":
+        return [".com", ".exe", ".bat", ".cmd"]
+    for e0 in pathext_value.lower().split(";"):
+        e: str = e0
+        if e == "":
+            continue
+        if e[0] != ".":
+            e = "." + e
+        out.append(e)
+    return out
+
+
+# ------------------------------------------------------------------ look-up
+
+LOOK_OK: int = 0
+LOOK_NOT_FOUND: int = 1
+LOOK_DOT: int = 2
+LOOK_INVALID: int = 3
+
+
+class ProcLook:
+    """Result of a program look-up (proc_look_resolve). `status` is LOOK_OK, LOOK_NOT_FOUND,
+    LOOK_DOT (found only relative to the current directory: `path` holds it,
+    but it must not be run unless the caller asks for it; Go's ErrDot) or
+    LOOK_INVALID. `error` is the message."""
+
+    status: int
+    path: str
+    error: str
+
+    def __init__(self) -> None:
+        self.status = LOOK_NOT_FOUND
+        self.path = ""
+        self.error = ""
+
+
+def _look_msg(file: str, text: str) -> str:
+    return "exec: \"" + file + "\": " + text
+
+
+class ProcLookPlan:
+    """The files to try, in order, for one program name: no file is touched
+    here. The caller looks at each candidate (is it a file, not a folder?) and
+    hands the full path of those that are (and "" for the rest) to
+    proc_look_resolve. Candidates of one `base` are the base itself (when it
+    already has an extension) and the base with each PATHEXT extension; the
+    bases are, in Go's order, the current directory, then each PATH entry.
+
+    `explicit` is True for a name with a drive or separator: there is only one
+    base, the name itself."""
+
+    file: str
+    windows: bool
+    explicit: bool
+    invalid: bool
+    cand: list[str]
+    cand_base: list[int]
+    base_count: int
+    dot_base: int
+    has_ext: bool
+
+    def __init__(self, file: str, windows: bool) -> None:
+        self.file = file
+        self.windows = windows
+        self.explicit = False
+        self.invalid = False
+        self.cand = []
+        self.cand_base = []
+        self.base_count = 0
+        self.dot_base = -1
+        self.has_ext = False
+
+
+def _plan_base(plan: ProcLookPlan, base: str, exts: list[str]) -> None:
+    b: int = plan.base_count
+    plan.base_count += 1
+    if len(exts) == 0:
+        plan.cand.append(base)
+        plan.cand_base.append(b)
+        return
+    if _has_ext(base):
+        plan.cand.append(base)
+        plan.cand_base.append(b)
+    for e in exts:
+        plan.cand.append(base + e)
+        plan.cand_base.append(b)
+
+
+def proc_look_plan_windows(file: str, path_value: str, pathext_value: str, dot_ok: bool) -> ProcLookPlan:
+    """Plan of Go's LookPath on Windows. `dot_ok` is True unless the
+    NoDefaultCurrentDirectoryInExePath variable is set."""
+    plan: ProcLookPlan = ProcLookPlan(file, True)
+    if file == "" or proc_has_nul(file):
+        plan.invalid = True
+        return plan
+    exts: list[str] = proc_path_exts(pathext_value)
+    plan.has_ext = _has_ext(file)
+    if ":" in file or "\\" in file or "/" in file:
+        plan.explicit = True
+        _plan_base(plan, file, exts)
+        return plan
+    if dot_ok:
+        plan.dot_base = plan.base_count
+        _plan_base(plan, proc_join(".", file, True), exts)
+    for dir in proc_split_list(path_value, True):
+        if dir == "":
+            continue
+        _plan_base(plan, proc_join(dir, file, True), exts)
+    return plan
+
+
+def proc_look_plan_unix(file: str, path_value: str) -> ProcLookPlan:
+    """Plan of Go's LookPath on Unix: a name with `/` is the only candidate;
+    otherwise each PATH entry ("" means ".") joined with the name."""
+    plan: ProcLookPlan = ProcLookPlan(file, False)
+    if file == "" or proc_has_nul(file):
+        plan.invalid = True
+        return plan
+    if "/" in file:
+        plan.explicit = True
+        _plan_base(plan, file, [])
+        return plan
+    for dir0 in proc_split_list(path_value, False):
+        dir: str = dir0
+        if dir == "":
+            dir = "."
+        _plan_base(plan, proc_join(dir, file, False), [])
+    return plan
+
+
+def _first_hit(plan: ProcLookPlan, base: int, full: list[str]) -> int:
+    """Index of the first candidate of `base` that exists, -1 if none."""
+    for i in range(len(plan.cand)):
+        if plan.cand_base[i] == base and full[i] != "":
+            return i
+    return -1
+
+
+def proc_look_resolve(plan: ProcLookPlan, full: list[str]) -> ProcLook:
+    """The outcome of a look-up. `full[i]` is the full path of candidate i
+    when it is a file, "" when it is not (same length as plan.cand). Two paths
+    count as the same file when their full paths are equal ignoring case on
+    Windows. The rules are those of Go's LookPath: a hit that is relative to
+    the current directory is LOOK_DOT (found, but not to be run unless the
+    caller says so), unless the same file is also found through an absolute
+    PATH entry, which then wins."""
+    r: ProcLook = ProcLook()
+    if plan.invalid:
+        r.status = LOOK_INVALID
+        r.error = "exec: no command"
+        return r
+    nf: str = "executable file not found in %PATH%"
+    if not plan.windows:
+        nf = "executable file not found in $PATH"
+    if plan.explicit:
+        h: int = _first_hit(plan, 0, full)
+        if h >= 0:
+            r.status = LOOK_OK
+            r.path = plan.cand[h]
+            return r
+        if plan.windows:
+            if plan.has_ext:
+                r.error = _look_msg(plan.file, "file does not exist")
+            else:
+                r.error = _look_msg(plan.file, nf)
+        else:
+            r.error = _look_msg(plan.file, "no such file or directory")
+        return r
+    dotf: str = ""
+    dotfull: str = ""
+    if plan.dot_base >= 0:
+        d: int = _first_hit(plan, plan.dot_base, full)
+        if d >= 0:
+            dotf = plan.cand[d]
+            dotfull = full[d]
+    for b in range(plan.base_count):
+        if b == plan.dot_base:
+            continue
+        h2: int = _first_hit(plan, b, full)
+        if h2 < 0:
+            continue
+        f: str = plan.cand[h2]
+        if dotf != "" and not _same_file(plan.windows, dotfull, full[h2]):
+            r.status = LOOK_DOT
+            r.path = dotf
+            r.error = _look_msg(plan.file, "cannot run executable found relative to current directory")
+            return r
+        if not proc_is_abs(f, plan.windows):
+            if dotf == "":
+                dotf = f
+                dotfull = full[h2]
+            if not plan.windows:
+                # on Unix the first relative hit ends the search at once
+                r.status = LOOK_DOT
+                r.path = f
+                r.error = _look_msg(plan.file, "cannot run executable found relative to current directory")
+                return r
+            continue
+        r.status = LOOK_OK
+        r.path = f
+        return r
+    if dotf != "":
+        r.status = LOOK_DOT
+        r.path = dotf
+        r.error = _look_msg(plan.file, "cannot run executable found relative to current directory")
+        return r
+    r.error = _look_msg(plan.file, nf)
+    return r
+
+
+def _same_file(windows: bool, a: str, b: str) -> bool:
+    if windows:
+        return a.lower() == b.lower()
+    return a == b
+
+
+def _has_ext(file: str) -> bool:
+    i: int = len(file) - 1
+    while i >= 0:
+        c: str = file[i]
+        if c == ".":
+            return True
+        if c == ":" or c == "\\" or c == "/":
+            return False
+        i -= 1
+    return False
+
+# --------------------------------------------------------- bounded output
+
+class ProcBuffer:
+    """Captured output with an upper bound. `add` keeps what fits and counts
+    the rest in `dropped`; reading from the child goes on either way, so a
+    chatty child never blocks on a full pipe."""
+
+    data: list[int]
+    max: int
+    dropped: int
+    total: int
+
+    def __init__(self, max_bytes: int) -> None:
+        self.data = []
+        self.max = max_bytes
+        self.dropped = 0
+        self.total = 0
+
+    def add(self, chunk: list[u8], n: int) -> None:
+        self.total += n
+        room: int = self.max - len(self.data)
+        if room < 0:
+            room = 0
+        take: int = n
+        if take > room:
+            take = room
+        for i in range(take):
+            self.data.append(int(chunk[i]))
+        self.dropped += n - take
+
+    def truncated(self) -> bool:
+        return self.dropped > 0

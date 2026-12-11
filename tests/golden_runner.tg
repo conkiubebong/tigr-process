@@ -1,0 +1,133 @@
+# tests/golden_runner.tg - runs tests/cases.txt with tigr-process and prints one
+# line per case. tests/golden_go/main.go and tests/golden_rust/src/main.rs do the
+# same with Go's os/exec and Rust's std::process; run_tests.ps1 compares the
+# three outputs.
+#
+#   golden_runner <helper.exe> <cases.txt>
+
+import sys
+import fs
+from proc_command import ProcCommand, ProcResult, proc_utf8_text, proc_hex
+from proc_windows import proc_run
+
+
+def unhex(h: str) -> list[int]:
+    out: list[int] = []
+    if h == "~":
+        return out
+    i: int = 0
+    while i + 1 < len(h):
+        out.append(hexval(h[i]) * 16 + hexval(h[i + 1]))
+        i += 2
+    return out
+
+
+def hexval(c: str) -> int:
+    v: int = ord(c)
+    if v >= 48 and v <= 57:
+        return v - 48
+    if v >= 97 and v <= 102:
+        return v - 87
+    return v - 55
+
+
+def text_of(h: str) -> str:
+    return proc_utf8_text(unhex(h))
+
+
+def fnv(b: list[int]) -> int:
+    h: int = 2166136261
+    for x in b:
+        h = ((h ^ x) * 16777619) & 4294967295
+    return h
+
+
+def esc(b: list[int]) -> str:
+    o: list[str] = ["\""]
+    for x in b:
+        if x == 34:
+            o.append("\\\"")
+        elif x == 92:
+            o.append("\\\\")
+        elif x == 10:
+            o.append("\\n")
+        elif x == 13:
+            o.append("\\r")
+        elif x >= 32 and x < 127:
+            o.append(chr(x))
+        else:
+            o.append("\\x" + ("0" + proc_hex(x))[-2:])
+    o.append("\"")
+    return "".join(o)
+
+
+def summary(b: list[int]) -> str:
+    if len(b) <= 4000:
+        return esc(b)
+    return "len=" + str(len(b)) + " fnv=" + ("00000000" + proc_hex(fnv(b)))[-8:]
+
+
+def dir_of(path: str) -> str:
+    cut: int = -1
+    for i in range(len(path)):
+        if path[i] == "\\":
+            cut = i
+    return path[:cut]
+
+
+def main() -> None:
+    a: list[str] = sys.argv
+    base: int = 0
+    if len(a) >= 4:
+        base = 1
+    helper: str = a[base + 1]
+    lines: list[str] = fs.read_text(a[base + 2]).split("\n")
+    for line0 in lines:
+        line: str = line0.strip()
+        if line == "":
+            continue
+        words: list[str] = line.split(" ")
+        name: str = words[0]
+        mode: str = words[1]
+        prog: str = helper
+        args: list[str] = []
+        if mode == "NOPROGRAM":
+            prog = "dmv-no-such-program"
+        elif mode == "BATCH":
+            prog = dir_of(helper) + "\\args.cmd"
+        else:
+            args.append(mode)
+        cmd: ProcCommand = ProcCommand(prog)
+        cmd.max_output = 100000000
+        i: int = 2
+        while i < len(words) and words[i] != "--":
+            o: str = words[i]
+            if o.startswith("env:set:"):
+                rest: list[str] = o[8:].split(":")
+                cmd.env_set(rest[0], text_of(rest[1]))
+            elif o.startswith("env:rm:"):
+                cmd.env_remove(o[7:])
+            elif o == "env:clear":
+                cmd.env_clear()
+            elif o.startswith("cwd:"):
+                cmd.current_dir(text_of(o[4:]))
+            elif o.startswith("stdin:"):
+                cmd.input(unhex(o[6:]))
+            elif o.startswith("timeout:"):
+                cmd.timeout(int(o[8:]))
+            i += 1
+        i += 1
+        while i < len(words):
+            args.append(text_of(words[i]))
+            i += 1
+        cmd.args = args
+        r: ProcResult = proc_run(cmd)
+        if not r.started:
+            print(name + ": START-ERROR")
+        elif r.timed_out:
+            print(name + ": TIMEOUT")
+        else:
+            print(name + ": exit=" + str(r.code) + " out=" + summary(r.stdout) + " err=" + summary(r.stderr))
+
+
+main()

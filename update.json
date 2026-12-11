@@ -1,8 +1,10 @@
 {
   "name": "tigr-process",
-  "description": "Pure Tigr parsers for bounded Linux, Windows and macOS process snapshots.",
+  "description": "Start programs on Windows with Rust and Go exact argument quoting, environment, PATH look-up, bounded output and timeouts (sans-IO core plus Windows adapter), and parse process and host snapshots.",
   "imports": [
-    "process"
+    "process",
+    "proc_command",
+    "proc_windows"
   ],
   "verified_targets": [
     "windows-x64",

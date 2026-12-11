@@ -1,0 +1,274 @@
+# tests/test_command.tg - the sans-IO core (proc_command.tg).
+#
+# Known answers come from the Go standard library (tests/golden/vectors.txt:
+# syscall.EscapeArg, filepath.Clean, Join and SplitList, recorded by
+# tests/golden_go) and from the rules of Rust's std::process read in its source
+# (command line, batch line, environment order). The spawn tests
+# (test_spawn.tg and the golden comparison) check the same rules against real
+# processes.
+#
+#   test_command <tests/golden/vectors.txt>
+
+import fs
+import sys
+from testkit import T
+from proc_command import ProcCommand, ProcResult, ProcBat, ProcLook, ProcBuffer, proc_quote_arg, proc_make_command_line, proc_make_bat_command_line, proc_is_batch, proc_env_merge, proc_env_key_order, proc_env_split, proc_split_list, proc_clean_path, proc_join, proc_is_abs, proc_ext, proc_base, proc_path_exts, proc_look_plan_windows, proc_look_plan_unix, proc_look_resolve, ProcLookPlan, proc_exit_text, proc_utf8_text, proc_utf8_bytes, LOOK_OK, LOOK_DOT, LOOK_NOT_FOUND, LOOK_INVALID
+
+t: T = T("test_command")
+
+
+def unhex(h: str) -> str:
+    if h == "~":
+        return ""
+    b: list[int] = []
+    i: int = 0
+    while i + 1 < len(h):
+        b.append(hv(h[i]) * 16 + hv(h[i + 1]))
+        i += 2
+    return proc_utf8_text(b)
+
+
+def hv(c: str) -> int:
+    v: int = ord(c)
+    if v >= 97:
+        return v - 87
+    if v >= 65:
+        return v - 55
+    return v - 48
+
+
+def tohex(s: str) -> str:
+    digits: str = "0123456789abcdef"
+    out: list[str] = []
+    for b in proc_utf8_bytes(s):
+        out.append(digits[b // 16] + digits[b % 16])
+    return "".join(out)
+
+
+def test_go_vectors(file: str) -> None:
+    text: str = fs.read_text(file)
+    n_escape: int = 0
+    n_clean: int = 0
+    n_join: int = 0
+    n_list: int = 0
+    for line0 in text.split("\n"):
+        line: str = line0.replace("\r", "")
+        if line == "":
+            continue
+        f: list[str] = line.split("|")
+        if f[0] == "clean":
+            want: str = unhex(f[2])
+            got: str = proc_clean_path(unhex(f[1]), True)
+            t.eq_str("clean " + f[1], got, want)
+            n_clean += 1
+        elif f[0] == "join":
+            t.eq_str("join " + f[1] + " " + f[2], proc_join(unhex(f[1]), unhex(f[2]), True), unhex(f[3]))
+            n_join += 1
+        elif f[0] == "list":
+            parts: list[str] = proc_split_list(unhex(f[1]), True)
+            shown: list[str] = []
+            for p in parts:
+                shown.append("[" + tohex(p) + "]")
+            t.eq_str("list " + f[1], "".join(shown), f[2])
+            n_list += 1
+        else:
+            t.eq_str("escape " + f[0], proc_quote_arg(unhex(f[0]), False), unhex(f[1]))
+            n_escape += 1
+    t.ok("escape vectors present", n_escape > 700)
+    t.ok("clean vectors present", n_clean > 20)
+    t.ok("join vectors present", n_join >= 8)
+    t.ok("list vectors present", n_list >= 7)
+
+
+def test_command_line() -> None:
+    t.eq_str("plain", proc_make_command_line("p.exe", ["a", "b"], False), "\"p.exe\" a b")
+    t.eq_str("space in program", proc_make_command_line("C:\\Program Files\\x y.exe", ["a b", ""], False), "\"C:\\Program Files\\x y.exe\" \"a b\" \"\"")
+    t.eq_str("force quotes", proc_make_command_line("p", ["a", "b c", ""], True), "\"p\" \"a\" \"b c\" \"\"")
+    t.eq_str("quote and backslashes", proc_make_command_line("p", ["x\\\"y", "a b\\", "c\\\\"], False), "\"p\" x\\\\\\\"y \"a b\\\\\" c\\\\")
+    t.eq_str("no args", proc_make_command_line("p", [], False), "\"p\"")
+    t.eq_str("tab is a space", proc_quote_arg("a\tb", False), "\"a\tb\"")
+    t.eq_str("lone quote", proc_quote_arg("\"", False), "\\\"")
+    t.eq_str("empty", proc_quote_arg("", False), "\"\"")
+
+
+def test_bat() -> None:
+    b: ProcBat = proc_make_bat_command_line("C:\\x\\run.bat", ["a", "b c", ""], False)
+    t.ok("bat ok", b.ok)
+    t.eq_str("bat line", b.line, "cmd.exe /e:ON /v:OFF /d /c \"\"C:\\x\\run.bat\" a \"b c\" \"\"\"")
+    b = proc_make_bat_command_line("s.bat", ["a&b", "%PATH%", "x\"y"], False)
+    t.eq_str("bat special", b.line, "cmd.exe /e:ON /v:OFF /d /c \"\"s.bat\" \"a&b\" \"%%cd:~,%PATH%%cd:~,%\" \"x\"\"y\"\"")
+    b = proc_make_bat_command_line("s.bat", ["a\\"], False)
+    t.eq_str("bat trailing backslash", b.line, "cmd.exe /e:ON /v:OFF /d /c \"\"s.bat\" \"a\\\\\"\"")
+    t.ok("bat rejects quote in script", not proc_make_bat_command_line("a\"b.bat", [], False).ok)
+    t.ok("bat rejects caret", not proc_make_bat_command_line("a^b.bat", [], False).ok)
+    t.ok("bat rejects percent", not proc_make_bat_command_line("a%b.bat", [], False).ok)
+    t.ok("bat rejects trailing backslash", not proc_make_bat_command_line("dir\\", [], False).ok)
+    t.ok("bat rejects newline", not proc_make_bat_command_line("s.bat", ["a\nb"], False).ok)
+    t.ok("bat rejects CR", not proc_make_bat_command_line("s.bat", ["a\rb"], False).ok)
+    t.ok("is batch", proc_is_batch("x.BAT") and proc_is_batch("a\\b.cmd") and not proc_is_batch("x.exe") and not proc_is_batch("bat"))
+
+
+def test_env() -> None:
+    base: list[str] = ["Path=C:\\w", "DMV_A=1", "=C:=C:\\dir", "zeta=z", "NOEQUALS", "Alpha=a"]
+    c: ProcCommand = ProcCommand("p")
+    c.env_set("dmv_a", "2")
+    c.env_set("NEW", "n")
+    c.env_remove("ZETA")
+    m: list[str] = proc_env_merge(base, c)
+    t.eq_str("merged order, first spelling of a name is kept", "|".join(m), "=C:=C:\\dir|Alpha=a|DMV_A=2|NEW=n|Path=C:\\w")
+    c2: ProcCommand = ProcCommand("p")
+    c2.env_clear()
+    c2.env_set("X", "1")
+    t.eq_str("clear then set", "|".join(proc_env_merge(base, c2)), "X=1")
+    c3: ProcCommand = ProcCommand("p")
+    c3.env_set("A", "1")
+    c3.env_clear()
+    t.eq_int("clear after set", len(proc_env_merge(base, c3)), 0)
+    c4: ProcCommand = ProcCommand("p")
+    c4.env_set("K", "1")
+    c4.env_set("k", "2")
+    t.eq_str("later wins, first spelling kept", "|".join(proc_env_merge([], c4)), "K=2")
+    t.eq_int("order a<B", proc_env_key_order("a", "B"), -1)
+    t.eq_int("order equal", proc_env_key_order("Path", "PATH"), 0)
+    t.eq_int("order longer", proc_env_key_order("ab", "a"), 1)
+    kv: list[str] = proc_env_split("=C:=C:\\x")
+    t.eq_str("split drive entry name", kv[0], "=C:")
+    t.eq_str("split drive entry value", kv[1], "C:\\x")
+    t.eq_int("split none", len(proc_env_split("NOEQ")), 0)
+    t.eq_str("split empty value", proc_env_split("E=")[1], "")
+
+
+def fake_files(want: list[str], path: str) -> bool:
+    for w in want:
+        if w == path.lower():
+            return True
+    return False
+
+
+def fs_full(files: list[str], cands: list[str]) -> list[str]:
+    out: list[str] = []
+    for c in cands:
+        hit: str = ""
+        for f in files:
+            if f == c.lower():
+                hit = c
+        out.append(hit)
+    return out
+
+
+def look_win(files: list[str], file: str, path: str, pathext: str, dot_ok: bool) -> ProcLook:
+    plan: ProcLookPlan = proc_look_plan_windows(file, path, pathext, dot_ok)
+    return proc_look_resolve(plan, fs_full(files, plan.cand))
+
+
+def look_unix(files: list[str], file: str, path: str) -> ProcLook:
+    plan: ProcLookPlan = proc_look_plan_unix(file, path)
+    full: list[str] = []
+    for c in plan.cand:
+        hit: str = ""
+        for f in files:
+            if f == c:
+                hit = c
+        full.append(hit)
+    return proc_look_resolve(plan, full)
+
+
+def test_look() -> None:
+    files: list[str] = ["c:\\bin\\tool.exe", "c:\\bin\\script.cmd", "c:\\bin2\\tool.exe", "c:\\bin\\noext", "tool.exe", "only-dot.exe", "c:\\bin\\both.com", "c:\\bin\\both.exe", "c:\\bin\\weird.bat.exe", "c:\\bin\\dir.exe.bat"]
+    path: str = "C:\\bin;C:\\bin2"
+    r: ProcLook = look_win(files, "script", path, ".COM;.EXE;.BAT;.CMD", True)
+    t.eq_int("script status", r.status, LOOK_OK)
+    t.eq_str("script path", r.path, "C:\\bin\\script.cmd")
+    r = look_win(files, "both", path, ".COM;.EXE", True)
+    t.eq_str("first PATHEXT extension wins", r.path, "C:\\bin\\both.com")
+    r = look_win(files, "both", path, ".EXE;.COM", True)
+    t.eq_str("order of PATHEXT", r.path, "C:\\bin\\both.exe")
+    r = look_win(files, "only-dot", path, "", True)
+    t.eq_int("current directory hit is refused", r.status, LOOK_DOT)
+    r = look_win(files, "only-dot", path, "", False)
+    t.eq_int("NoDefaultCurrentDirectoryInExePath", r.status, LOOK_NOT_FOUND)
+    r = look_win(files, "tool", path, "", True)
+    t.eq_int("dot copy differs from PATH copy: refused", r.status, LOOK_DOT)
+    t.eq_str("it reports the relative one", r.path, "tool.exe")
+    r = look_win(files, "noext", path, "", True)
+    t.eq_int("a file without extension is not a program", r.status, LOOK_NOT_FOUND)
+    r = look_win(files, "weird.bat", path, "", True)
+    t.eq_str("name with a dot still gets extensions", r.path, "C:\\bin\\weird.bat.exe")
+    r = look_win(files, "C:\\bin\\tool", path, "", True)
+    t.eq_str("explicit path gets an extension", r.path, "C:\\bin\\tool.exe")
+    r = look_win(files, "C:\\bin\\tool.exe", path, "", True)
+    t.eq_str("explicit path with extension", r.path, "C:\\bin\\tool.exe")
+    r = look_win(files, "C:\\bin\\missing", path, "", True)
+    t.eq_int("explicit path missing", r.status, LOOK_NOT_FOUND)
+    r = look_win(files, "", path, "", True)
+    t.eq_int("empty name", r.status, LOOK_INVALID)
+    r = look_win(files, "a\x00b", path, "", True)
+    t.eq_int("nul in name", r.status, LOOK_INVALID)
+    r = look_win(files, "script", ";C:\\bin;;", "", True)
+    t.eq_str("empty PATH entries are skipped", r.path, "C:\\bin\\script.cmd")
+    exts: list[str] = proc_path_exts("EXE; .Cmd;;bat")
+    t.eq_str("pathext (a blank stays, as in Go)", ",".join(exts), ".exe,. .cmd,.bat")
+    t.eq_str("pathext default", ",".join(proc_path_exts("")), ".com,.exe,.bat,.cmd")
+    t.eq_str("ext", proc_ext("a\\b.c\\d", True), "")
+    t.eq_str("ext 2", proc_ext("x.tar.gz", True), ".gz")
+    t.eq_str("base", proc_base("a/b\\c.exe", True), "c.exe")
+    t.ok("abs", proc_is_abs("C:\\x", True) and proc_is_abs("\\\\h\\s\\x", True) and not proc_is_abs("x", True) and not proc_is_abs("C:x", True) and not proc_is_abs("\\x", True))
+    # an absolute PATH entry that is the very same file as the current-directory hit wins
+    r = look_win(["c:\\w\\t.exe"], "t", "C:\\w", "", True)
+    t.eq_int("plain candidates without a dot copy", r.status, LOOK_OK)
+
+
+def test_look_unix() -> None:
+    files: list[str] = ["/usr/bin/ls", "/bin/ls", "bin/rel", "here", "./here", "/opt/x/tool"]
+    r: ProcLook = look_unix(files, "ls", "/usr/bin:/bin")
+    t.eq_str("first PATH entry", r.path, "/usr/bin/ls")
+    r = look_unix(files, "tool", "/usr/bin:/opt/x")
+    t.eq_str("later entry", r.path, "/opt/x/tool")
+    r = look_unix(files, "rel", "bin")
+    t.eq_int("relative PATH entry is refused", r.status, LOOK_DOT)
+    r = look_unix(files, "here", ":/bin")
+    t.eq_int("empty entry means the current directory", r.status, LOOK_DOT)
+    r = look_unix(files, "./here", "/bin")
+    t.eq_int("explicit path", r.status, LOOK_OK)
+    r = look_unix(files, "nope", "/bin")
+    t.eq_int("not found", r.status, LOOK_NOT_FOUND)
+    t.eq_str("clean unix", proc_clean_path("/a/./b//c/../d/", False), "/a/b/d")
+    t.eq_str("clean unix rooted dotdot", proc_clean_path("/../a", False), "/a")
+    t.eq_str("clean unix empty", proc_clean_path("", False), ".")
+    t.eq_str("split unix", ",".join(proc_split_list("a:b::c", False)), "a,b,,c")
+
+def test_misc() -> None:
+    b: ProcBuffer = ProcBuffer(5)
+    chunk: list[u8] = [u8(1), u8(2), u8(3), u8(4)]
+    b.add(chunk, 4)
+    b.add(chunk, 4)
+    t.eq_int("kept", len(b.data), 5)
+    t.eq_int("dropped", b.dropped, 3)
+    t.eq_int("total", b.total, 8)
+    t.ok("truncated", b.truncated())
+    t.eq_str("exit text", proc_exit_text(3), "exit code: 3")
+    t.eq_str("exit text high bit", proc_exit_text(3221225477), "exit code: 0xc0000005")
+    t.eq_str("lossy", proc_utf8_text([104, 255, 105, 226, 130]), "h\ufffdi\ufffd")
+    t.eq_str("utf8 round trip", proc_utf8_text(proc_utf8_bytes("h\u00e9 \u4e2d \U0001F600")), "h\u00e9 \u4e2d \U0001F600")
+    c: ProcCommand = ProcCommand("x").arg("a").arg("b").input_text("hi").timeout(50).limit_output(7)
+    t.eq_int("builder args", len(c.args), 2)
+    t.eq_int("builder input", len(c.stdin), 2)
+    t.ok("builder flags", c.has_stdin and c.timeout_ms == 50 and c.max_output == 7)
+    r: ProcResult = ProcResult()
+    t.ok("fresh result is not a success", not r.success())
+
+
+def main() -> None:
+    test_go_vectors(sys.argv[len(sys.argv) - 1])
+    test_command_line()
+    test_bat()
+    test_env()
+    test_look()
+    test_look_unix()
+    test_misc()
+    t.finish()
+
+
+
+
+main()

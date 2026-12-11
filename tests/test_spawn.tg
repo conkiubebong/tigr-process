@@ -1,0 +1,368 @@
+# tests/test_spawn.tg - real child processes through proc_windows.tg.
+#
+#   test_spawn <helper.exe> <fixture dir> <golden/lookup.txt>
+#
+# The helper (tests/helper.tg) is the child. The fixture dir holds the files of
+# the program look-up test (made by run_tests.ps1); golden/lookup.txt is what Go's
+# exec.LookPath found in it.
+
+import fs
+import sys
+from testkit import T
+from proc_command import ProcCommand, ProcResult, ProcLook, ProcLookPlan, proc_utf8_text, proc_utf8_bytes, proc_look_plan_windows, proc_look_resolve, LOOK_OK, LOOK_DOT
+from proc_windows import proc_run, proc_spawn, proc_find_program, proc_is_file, proc_full_path, proc_getenv, proc_os_error_text, ProcChild
+
+
+@extern("C", dll="kernel32.dll")
+def OpenProcess(access: u32, inherit: i32, pid: u32) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetExitCodeProcess(handle: int, code: list[u32]) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def TerminateProcess(handle: int, code: u32) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(h: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def SetCurrentDirectoryW(path: list[u16]) -> i32:
+    pass
+
+
+t: T = T("test_spawn")
+helper: list[str] = [""]
+
+
+def alive(pid: int) -> bool:
+    h: int = OpenProcess(u32(1024), i32(0), u32(pid))
+    if h == 0:
+        return False
+    code: list[u32] = [u32(0)]
+    ok: bool = GetExitCodeProcess(h, code) != i32(0) and int(code[0]) == 259
+    CloseHandle(h)
+    return ok
+
+
+def kill_pid(pid: int) -> None:
+    h: int = OpenProcess(u32(1), i32(0), u32(pid))
+    if h != 0:
+        TerminateProcess(h, u32(1))
+        CloseHandle(h)
+
+
+def hexs(s: str) -> str:
+    digits: str = "0123456789abcdef"
+    out: list[str] = []
+    for b in proc_utf8_bytes(s):
+        out.append(digits[b // 16] + digits[b % 16])
+    return "".join(out)
+
+
+def run_helper(args: list[str]) -> ProcResult:
+    c: ProcCommand = ProcCommand(helper[0])
+    c.args = args
+    return proc_run(c)
+
+
+def test_roundtrip() -> None:
+    alphabet: list[str] = ["a", " ", "\t", "\"", "\\"]
+    items: list[str] = [""]
+    prev: list[str] = [""]
+    for n in range(3):
+        nxt: list[str] = []
+        for p in prev:
+            for ch in alphabet:
+                nxt.append(p + ch)
+        for s in nxt:
+            items.append(s)
+        prev = nxt
+    items.append("h\u00e9llo w\u00f6rld")
+    items.append("\u4e2d\u6587 \U0001F600")
+    items.append("x\\\\\\\"\\\\ y\\")
+    total: int = 0
+    wrong: int = 0
+    start: int = 0
+    while start < len(items):
+        batch: list[str] = []
+        k: int = start
+        while k < len(items) and len(batch) < 60:
+            batch.append(items[k])
+            k += 1
+        args: list[str] = ["argv"]
+        for b in batch:
+            args.append(b)
+        r: ProcResult = run_helper(args)
+        t.ok("helper ran", r.success())
+        lines: list[str] = r.out_text().split("\n")
+        got: dict[str, str] = {}
+        for ln in lines:
+            eq: int = ln.find("=")
+            if eq > 0:
+                got[ln[:eq]] = ln[eq + 1:]
+        for i in range(len(batch)):
+            key: str = "ARG" + str(i + 2)
+            want: str = hexs(batch[i])
+            have: str = ""
+            if key in got:
+                have = got[key]
+            total += 1
+            if have != want:
+                wrong += 1
+                if wrong < 6:
+                    print("round trip failed for " + want + " got " + have)
+        start = k
+    t.eq_int("arguments that did not come back unchanged", wrong, 0)
+    t.ok("many arguments checked", total > 150)
+
+
+def test_basic() -> None:
+    r: ProcResult = run_helper(["exit", "7"])
+    t.ok("started", r.started)
+    t.eq_int("exit code", r.code, 7)
+    t.ok("not a success", not r.success())
+    r = run_helper(["mixed"])
+    t.eq_str("stdout", r.out_text(), "o1o2")
+    t.eq_str("stderr", r.err_text(), "e1\n")
+    r = run_helper(["exit", "259"])
+    t.eq_int("code 259 is a code, not STILL_ACTIVE", r.code, 259)
+    c: ProcCommand = ProcCommand(helper[0])
+    c.args = ["mixed"]
+    c.merge_stderr = True
+    r = proc_run(c)
+    t.eq_int("merged length", len(r.stdout), 7)
+    t.eq_int("merged: nothing on stderr", len(r.stderr), 0)
+    r = run_helper(["out", "300000"])
+    t.eq_int("large output kept", len(r.stdout), 300000)
+    t.ok("not truncated", not r.stdout_truncated)
+
+
+def test_bound() -> None:
+    c: ProcCommand = ProcCommand(helper[0])
+    c.args = ["out", "500000"]
+    c.max_output = 1000
+    r: ProcResult = proc_run(c)
+    t.ok("child finished", r.success())
+    t.eq_int("kept", len(r.stdout), 1000)
+    t.ok("truncated", r.stdout_truncated)
+    t.ok("stderr not truncated", not r.stderr_truncated)
+    c2: ProcCommand = ProcCommand(helper[0])
+    c2.args = ["err", "200000"]
+    c2.max_output = 10
+    r = proc_run(c2)
+    t.eq_int("stderr kept", len(r.stderr), 10)
+    t.ok("stderr truncated", r.stderr_truncated)
+
+
+def test_stdin() -> None:
+    big: list[int] = []
+    for i in range(3000000):
+        big.append(97 + (i % 26))
+    c: ProcCommand = ProcCommand(helper[0])
+    c.args = ["stdin"]
+    c.input(big)
+    r: ProcResult = proc_run(c)
+    t.ok("3 MB of input did not block", r.success())
+    t.ok("length reported", r.out_text().startswith("LEN=3000000 HEX=61626364"))
+    c2: ProcCommand = ProcCommand(helper[0])
+    c2.args = ["stdin"]
+    r = proc_run(c2)
+    t.eq_str("no input is end of file", r.out_text(), "LEN=0 HEX=\n")
+
+
+def test_env_isolation() -> None:
+    before: str = proc_getenv("DMV_ISOLATION")
+    c: ProcCommand = ProcCommand(helper[0])
+    c.args = ["env", "DMV_ISOLATION"]
+    c.env_set("DMV_ISOLATION", "child only")
+    r: ProcResult = proc_run(c)
+    t.ok("child saw it", r.out_text().startswith("DMV_ISOLATION=" + hexs("child only")))
+    t.eq_str("caller's environment untouched", proc_getenv("DMV_ISOLATION"), before)
+
+
+def test_timeout_and_tree() -> None:
+    c: ProcCommand = ProcCommand(helper[0])
+    c.args = ["sleep", "20000"]
+    c.timeout(300)
+    r: ProcResult = proc_run(c)
+    t.ok("timed out", r.timed_out)
+    t.ok("fast", r.elapsed_ms < 5000)
+    t.eq_int("killed code", r.code, 1)
+    t.ok("not success", not r.success())
+    # a child that starts a child: the whole tree ends with the timeout
+    pidfile: str = proc_getenv("TEMP") + "\\dmv-pid-tree.txt"
+    c2: ProcCommand = ProcCommand(helper[0])
+    c2.args = ["tree", pidfile]
+    c2.timeout(1500)
+    r = proc_run(c2)
+    t.ok("tree timed out", r.timed_out)
+    pid: int = int(fs.read_text(pidfile))
+    t.ok("grandchild is gone", not alive(pid))
+    if alive(pid):
+        kill_pid(pid)
+    # without kill_tree the grandchild survives
+    c3: ProcCommand = ProcCommand(helper[0])
+    c3.args = ["tree", pidfile]
+    c3.timeout(1500)
+    c3.kill_tree = False
+    r = proc_run(c3)
+    pid3: int = int(fs.read_text(pidfile))
+    t.ok("grandchild survives without kill_tree", alive(pid3))
+    kill_pid(pid3)
+    # a normal exit leaves a daemon alone
+    c4: ProcCommand = ProcCommand(helper[0])
+    c4.args = ["daemon", pidfile]
+    c4.timeout(10000)
+    r = proc_run(c4)
+    pid4: int = int(fs.read_text(pidfile))
+    t.ok("parent finished normally", r.success() and not r.timed_out)
+    t.ok("daemon survives a normal exit", alive(pid4))
+    kill_pid(pid4)
+
+
+def test_pump_two() -> None:
+    a: ProcCommand = ProcCommand(helper[0])
+    a.args = ["sleep", "300"]
+    b: ProcCommand = ProcCommand(helper[0])
+    b.args = ["sleep", "300"]
+    ca: ProcChild = proc_spawn(a)
+    cb: ProcChild = proc_spawn(b)
+    t.ok("both started", ca.result().started and cb.result().started)
+    ra: bool = True
+    rb: bool = True
+    rounds: int = 0
+    while (ra or rb) and rounds < 2000:
+        if ra:
+            ra = ca.pump(2)
+        if rb:
+            rb = cb.pump(2)
+        rounds += 1
+    t.ok("both finished", (not ra) and (not rb))
+    t.ok("in parallel, not one after the other", ca.result().elapsed_ms < 590 and cb.result().elapsed_ms < 590)
+    t.eq_str("output a", ca.result().out_text(), "slept\n")
+    t.eq_str("output b", cb.result().out_text(), "slept\n")
+
+
+def test_errors() -> None:
+    r: ProcResult = proc_run(ProcCommand("dmv-no-such-program"))
+    t.ok("not started", not r.started)
+    t.eq_str("error", r.error, "program not found")
+    c: ProcCommand = ProcCommand(helper[0])
+    c.args = ["cwd"]
+    c.current_dir("C:\\dmv-no-such-directory")
+    r = proc_run(c)
+    t.ok("bad directory not started", not r.started)
+    t.eq_str("bad directory text", r.error, "The directory name is invalid. (os error 267)")
+    r = proc_run(ProcCommand(""))
+    t.ok("empty program", not r.started)
+    c2: ProcCommand = ProcCommand(helper[0])
+    c2.args = ["a\x00b"]
+    r = proc_run(c2)
+    t.ok("nul in an argument", (not r.started) and r.error == "nul byte found in provided data")
+    c3: ProcCommand = ProcCommand(helper[0])
+    c3.args = ["x" * 40000]
+    r = proc_run(c3)
+    t.ok("command line too long", not r.started)
+    t.eq_str("text of error 5", proc_os_error_text(5), "Access is denied. (os error 5)")
+    t.eq_str("text of an unknown code", proc_os_error_text(0x7fffffff), "os error 2147483647")
+    c4: ProcCommand = ProcCommand(helper[0])
+    c4.args = ["exit", "0"]
+    c4.show_window = False
+    r = proc_run(c4)
+    t.ok("fine again after errors", r.success())
+
+
+def test_path_lookup() -> None:
+    c: ProcCommand = ProcCommand("cmd")
+    c.args = ["/c", "exit", "3"]
+    r: ProcResult = proc_run(c)
+    t.ok("cmd found on PATH", r.started)
+    t.eq_int("cmd exit code", r.code, 3)
+    c2: ProcCommand = ProcCommand("cmd.exe").arg("/c").arg("echo").arg("hi")
+    r = proc_run(c2)
+    t.eq_str("echo", r.out_text(), "hi\r\n")
+
+
+def lookup_names(fixture: str) -> list[str]:
+    names: list[str] = ["tool1", "tool2", "noext", "dup", "tool3", "dir", "UPPER", "weird.bat", "cwdtool", "both", "tool1.exe", "tool1.EXE", ".\\tool1", "bin1\\tool1", "bin1\\noext", "nonesuch", "tool1.com", "tool2.cmd", "weird.bat.exe", "dir.exe", "bin2\\dir", "samedir"]
+    names.append(fixture + "\\bin1\\tool1")
+    names.append(fixture + "\\bin2\\tool3")
+    names.append(fixture + "\\bin2\\dir")
+    names.append(fixture + "\\nonesuch")
+    names.append(fixture + "\\cwdtool")
+    return names
+
+
+def test_lookup_like_go(fixture: str, golden: str) -> None:
+    SetCurrentDirectoryW(fixture.encode_utf16z())
+    path_value: str = proc_getenv("PATH")
+    pathext: str = proc_getenv("PATHEXT")
+    lower_fixture: str = fixture.lower()
+    want: list[str] = []
+    for l in fs.read_text(golden).split("\n"):
+        if l.strip() != "":
+            want.append(l.strip())
+    got: list[str] = []
+    for n in lookup_names(fixture):
+        plan: ProcLookPlan = proc_look_plan_windows(n, path_value, pathext, True)
+        full: list[str] = []
+        for cnd in plan.cand:
+            if proc_is_file(cnd):
+                full.append(proc_full_path(cnd))
+            else:
+                full.append("")
+        r: ProcLook = proc_look_resolve(plan, full)
+        label: str = n
+        if label.lower().startswith(lower_fixture + "\\"):
+            label = label[len(fixture) + 1:]
+        label = label.replace("\\", "/")
+        shown: str = r.path.lower()
+        if shown.startswith(lower_fixture + "\\"):
+            shown = shown[len(fixture) + 1:]
+        shown = shown.replace("\\", "/")
+        if r.status == LOOK_OK:
+            got.append(label + " => " + shown)
+        elif r.status == LOOK_DOT:
+            got.append(label + " => DOT " + shown)
+        else:
+            got.append(label + " => NOTFOUND")
+    t.eq_int("lookup lines", len(got), len(want))
+    for i in range(len(want)):
+        if i < len(got):
+            t.eq_str("lookup " + want[i], got[i], want[i])
+    # allow_dot turns the refusal into a hit
+    d: ProcLook = proc_find_program("cwdtool", path_value, True)
+    t.eq_int("allow_dot accepts the current directory", d.status, LOOK_OK)
+    d2: ProcLook = proc_find_program("cwdtool", path_value, False)
+    t.eq_int("default refuses it", d2.status, LOOK_DOT)
+    c: ProcCommand = ProcCommand("cwdtool")
+    r2: ProcResult = proc_run(c)
+    t.ok("running it is refused", (not r2.started) and r2.error.find("relative to current directory") >= 0)
+
+
+def main() -> None:
+    a: list[str] = sys.argv
+    base: int = len(a) - 3
+    helper[0] = a[base]
+    test_roundtrip()
+    test_basic()
+    test_bound()
+    test_stdin()
+    test_env_isolation()
+    test_timeout_and_tree()
+    test_pump_two()
+    test_errors()
+    test_path_lookup()
+    test_lookup_like_go(a[base + 1], a[base + 2])
+    t.finish()
+
+
+main()

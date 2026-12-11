@@ -1,0 +1,325 @@
+# tests/helper.tg - the small program the spawn tests start.
+#
+# Build it with daomai and give the path to the tests (they build it
+# themselves, see run_tests.ps1). Everything it prints is plain ASCII, so
+# the output can be compared byte for byte across Tigr, Go and Rust:
+#
+#   helper argv            QUOTED=1 when the command line starts with a quoted
+#                          program name (left out when DMV_NORAW is set: Go
+#                          does not quote it, Rust and Tigr do),
+#                          RAWTAIL=<hex of the command line after the program>,
+#                          N=<count including the program>, ARGn=<hex of each
+#                          argument parsed by CommandLineToArgvW, n >= 1>
+#   helper env NAME...     NAME=<hex of value> or NAME=unset; COUNT=<entries>
+#   helper envdump         every entry in the order received, as hex
+#   helper cwd             hex of the current directory
+#   helper stdin           LEN=<n> HEX=<first 64 bytes as hex>
+#   helper out N           N times "x" on stdout, no newline
+#   helper err N           N times "e" and a newline on stderr
+#   helper mixed           "o1" on stdout, "e1\n" on stderr, "o2" on stdout
+#   helper exit C          exit with code C
+#   helper sleep MS        wait, then print "slept"
+#   helper tree FILE       start a grandchild that sleeps 60 s, write its
+#                          process id to FILE, then sleep itself
+#   helper daemon FILE     start a grandchild that sleeps 20 s, write its
+#                          process id to FILE and exit at once
+#   helper pid             print the process id
+
+import sys
+import time
+import mem
+
+
+@extern("C", dll="kernel32.dll")
+def GetCommandLineW() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentDirectoryW(size: u32, buf: list[u16]) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetStdHandle(which: i32) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def ReadFile(file: int, buffer: list[u8], count: u32, read_count: list[u32], overlapped: int) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetEnvironmentVariableW(name: list[u16], buf: list[u16], size: u32) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetEnvironmentStringsW() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcessId() -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetLastError() -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CreateProcessW(application: list[u16], command: list[u16], process_attrs: int, thread_attrs: int, inherit_handles: i32, flags: u32, environment: int, directory: int, startup: list[int], info: list[int]) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(h: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetModuleFileNameW(module: int, path: list[u16], capacity: u32) -> u32:
+    pass
+
+
+@extern("C", dll="shell32.dll")
+def CommandLineToArgvW(command: int, argc: list[i32]) -> int:
+    pass
+
+
+def hexs(units: list[int]) -> str:
+    """Hex of the UTF-8 bytes of a text given as UTF-16 code units."""
+    z: list[u16] = []
+    z.resize(len(units))
+    for i in range(len(units)):
+        z[i] = u16(units[i])
+    text: str = ""
+    if len(units) > 0:
+        text = z.decode_utf16(len(units))
+    return hex_text(text)
+
+
+def hex_text(text: str) -> str:
+    digits: str = "0123456789abcdef"
+    b: list[u8] = text.encode_utf8z()
+    out: list[str] = []
+    for i in range(len(b) - 1):
+        v: int = int(b[i])
+        out.append(digits[v // 16] + digits[v % 16])
+    return "".join(out)
+
+
+def wide_at(p: int) -> list[int]:
+    """The NUL-terminated UTF-16 string at address p."""
+    out: list[int] = []
+    i: int = 0
+    while True:
+        c: int = mem.read_u16(p + i * 2)
+        if c == 0:
+            break
+        out.append(c)
+        i += 1
+    return out
+
+
+def tail_after_program(units: list[int]) -> list[int]:
+    """The command line after the program name, as the C runtime reads it:
+    a quoted name ends at the next quote, an unquoted one at the first space
+    or tab; the blanks after it are skipped."""
+    i: int = 0
+    n: int = len(units)
+    if n > 0 and units[0] == 34:
+        i = 1
+        while i < n and units[i] != 34:
+            i += 1
+        if i < n:
+            i += 1
+    else:
+        while i < n and units[i] != 32 and units[i] != 9:
+            i += 1
+    while i < n and (units[i] == 32 or units[i] == 9):
+        i += 1
+    out: list[int] = []
+    while i < n:
+        out.append(units[i])
+        i += 1
+    return out
+
+
+def do_argv() -> None:
+    cl: int = GetCommandLineW()
+    raw: list[int] = wide_at(cl)
+    if not env_present("DMV_NORAW"):
+        if len(raw) > 0 and raw[0] == 34:
+            print("QUOTED=1")
+        else:
+            print("QUOTED=0")
+    print("RAWTAIL=" + hexs(tail_after_program(wide_at(cl))))
+    argc: list[i32] = [i32(0)]
+    argv: int = CommandLineToArgvW(cl, argc)
+    n: int = int(argc[0])
+    print("N=" + str(n))
+    for i in range(1, n):
+        p: int = mem.read_u64(argv + i * 8)
+        print("ARG" + str(i) + "=" + hexs(wide_at(p)))
+
+
+def getenv_units(name: str) -> list[int]:
+    wide: list[u16] = name.encode_utf16z()
+    buf: list[u16] = []
+    buf.resize(32768)
+    n: int = int(GetEnvironmentVariableW(wide, buf, u32(32768)))
+    out: list[int] = []
+    if n > 0 and n < 32768:
+        for i in range(n):
+            out.append(int(buf[i]))
+    return out
+
+
+def env_present(name: str) -> bool:
+    wide: list[u16] = name.encode_utf16z()
+    buf: list[u16] = []
+    buf.resize(4)
+    n: int = int(GetEnvironmentVariableW(wide, buf, u32(4)))
+    if n > 0:
+        return True
+    return int(GetLastError()) != 203
+
+
+def do_env(names: list[str]) -> None:
+    for name in names:
+        if env_present(name):
+            print(name + "=" + hexs(getenv_units(name)))
+        else:
+            print(name + "=unset")
+    block: int = GetEnvironmentStringsW()
+    count: int = 0
+    p: int = block
+    while mem.read_u16(p) != 0:
+        n: int = 0
+        while mem.read_u16(p + n * 2) != 0:
+            n += 1
+        count += 1
+        p += (n + 1) * 2
+    print("COUNT=" + str(count))
+
+
+def do_envdump() -> None:
+    block: int = GetEnvironmentStringsW()
+    p: int = block
+    while mem.read_u16(p) != 0:
+        units: list[int] = wide_at(p)
+        print(hexs(units))
+        p += (len(units) + 1) * 2
+
+
+def do_cwd() -> None:
+    buf: list[u16] = []
+    buf.resize(32768)
+    n: int = int(GetCurrentDirectoryW(u32(32768), buf))
+    units: list[int] = []
+    for i in range(n):
+        units.append(int(buf[i]))
+    print(hexs(units))
+
+
+def do_stdin() -> None:
+    h: int = GetStdHandle(i32(-10))
+    chunk: list[u8] = bytearray(65536)
+    got: list[u32] = [u32(0)]
+    total: int = 0
+    first: list[int] = []
+    while True:
+        if ReadFile(h, chunk, u32(65536), got, 0) == u32(0):
+            break
+        n: int = int(got[0])
+        if n == 0:
+            break
+        for i in range(n):
+            if len(first) < 64:
+                first.append(int(chunk[i]))
+        total += n
+    digits: str = "0123456789abcdef"
+    hx: list[str] = []
+    for v in first:
+        hx.append(digits[v // 16] + digits[v % 16])
+    print("LEN=" + str(total) + " HEX=" + "".join(hx))
+
+
+def spawn_self(mode: str, arg: str, detached: bool) -> int:
+    path: list[u16] = []
+    path.resize(32768)
+    n: int = int(GetModuleFileNameW(0, path, u32(32768)))
+    exe: str = path.decode_utf16(n)
+    line: str = "\"" + exe + "\" " + mode + " " + arg
+    startup: list[int] = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    info: list[int] = [0, 0, 0]
+    app: list[u16] = exe.encode_utf16z()
+    cmd: list[u16] = line.encode_utf16z()
+    flags: int = 134217728
+    if CreateProcessW(app, cmd, 0, 0, i32(0), u32(flags), 0, 0, startup, info) == i32(0):
+        return -1
+    CloseHandle(info[1])
+    CloseHandle(info[0])
+    return info[2] & 4294967295
+
+
+def write_text_file(path: str, text: str) -> None:
+    import fs
+    fs.write_text(path, text)
+
+
+def main() -> None:
+    a: list[str] = sys.argv
+    base: int = 0
+    # argv[0] may or may not hold the program; find the mode word.
+    modes: list[str] = ["argv", "env", "envdump", "cwd", "stdin", "out", "err", "mixed", "exit", "sleep", "tree", "daemon", "pid", "grand"]
+    i0: int = 0
+    while i0 < len(a) and a[i0] not in modes:
+        i0 += 1
+    if i0 >= len(a):
+        print("no mode")
+        sys.exit(2)
+    mode: str = a[i0]
+    rest: list[str] = a[i0 + 1:]
+    if mode == "argv":
+        do_argv()
+    elif mode == "env":
+        do_env(rest)
+    elif mode == "envdump":
+        do_envdump()
+    elif mode == "cwd":
+        do_cwd()
+    elif mode == "stdin":
+        do_stdin()
+    elif mode == "out":
+        print("x" * int(rest[0]), end="")
+    elif mode == "err":
+        eprint("e" * int(rest[0]))
+    elif mode == "mixed":
+        print("o1", end="")
+        eprint("e1")
+        print("o2", end="")
+    elif mode == "exit":
+        sys.exit(int(rest[0]))
+    elif mode == "sleep":
+        time.sleep(float(int(rest[0])) / 1000.0)
+        print("slept")
+    elif mode == "grand":
+        time.sleep(60.0)
+    elif mode == "tree":
+        pid: int = spawn_self("grand", "x", False)
+        write_text_file(rest[0], str(pid))
+        time.sleep(60.0)
+    elif mode == "daemon":
+        pid2: int = spawn_self("grand", "x", True)
+        write_text_file(rest[0], str(pid2))
+        print("parent exit")
+    elif mode == "pid":
+        print(str(int(GetCurrentProcessId())))
+
+
+main()
